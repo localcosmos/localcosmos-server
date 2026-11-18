@@ -4,7 +4,7 @@ with open("README.md", "r") as fh:
     long_description = fh.read()
 
 install_requires = [
-    'django==6.1.0',
+    'django==6.1.3',
     'djangorestframework==3.18.0',
     'djangorestframework-simplejwt==5.5.1',
     'djangorestframework-camel-case==1.4.2',
@@ -27,7 +27,7 @@ install_requires = [
 
 setup(
     name='localcosmos_server',
-    version='1.3.3',
+    version='1.4.0',
     description='LocalCosmos Private Server. Run your own server for localcosmos.org apps.',
     long_description=long_description,
     long_description_content_type="text/markdown",

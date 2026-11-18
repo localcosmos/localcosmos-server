@@ -7,7 +7,7 @@ from localcosmos_server.utils import cron_from_datetime
 import json
 
 from .widgets import (JSONWidget, SelectDateTimeWidget, MobilePositionInput, CameraAndAlbumWidget,
-                        PointOrAreaInput)
+                        PointOrAreaInput, ObjectClassWidget, MorphotypeWidget)
 
 
 class JSONField(forms.MultiValueField):
@@ -87,5 +87,15 @@ class GeoJSONField(JSONField):
 class PictureField(forms.ImageField):
 
     widget = CameraAndAlbumWidget
+
+
+class ObjectClassField(forms.ChoiceField):
+
+    widget = ObjectClassWidget
+
+
+class MorphotypeField(forms.ChoiceField):
+
+    widget = MorphotypeWidget
 
 

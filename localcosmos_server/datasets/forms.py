@@ -14,7 +14,7 @@ from .api.serializers import DatasetSerializer
 
 from . import fields, widgets
 
-import json, decimal
+import json, decimal, os
 
 
 class DatasetValidationRoutineForm(forms.Form):
@@ -188,6 +188,78 @@ class ObservationForm(forms.Form):
 
         kwargs = {
             'choices' : form_field['definition']['choices'],
+        }
+
+        return kwargs
+
+
+    def get_MorphotypeField_field_kwargs(self, form_field):
+        return {'choices': self._get_morphotype_choices()}
+
+    def _get_morphotype_choices(self):
+        choices = [('', '-------')]
+
+        try:
+            features = self.app.get_features()
+            object_classes_feature = features.get('ObjectClasses')
+            if not object_classes_feature:
+                return choices
+
+            app_root = self.app.get_installed_app_path('preview')
+            if not app_root:
+                return choices
+
+            path = object_classes_feature.get('path', '')
+            if not path:
+                return choices
+
+            full_path = os.path.join(app_root, path.lstrip('/'))
+            with open(full_path, 'r') as f:
+                data = json.load(f)
+
+            for scientific_name, info in data.get('morphotypes', {}).get('classes', {}).items():
+                choices.append((scientific_name, info['name']))
+
+        except Exception:
+            pass
+
+        return choices
+
+
+    def _get_object_class_choices(self):
+        choices = [('', '-------')]
+
+        try:
+            features = self.app.get_features()
+            object_classes_feature = features.get('ObjectClasses')
+            if not object_classes_feature:
+                return choices
+
+            app_root = self.app.get_installed_app_path('preview')
+            if not app_root:
+                return choices
+
+            path = object_classes_feature.get('path', '')
+            if not path:
+                return choices
+
+            full_path = os.path.join(app_root, path.lstrip('/'))
+            with open(full_path, 'r') as f:
+                object_classes_data = json.load(f)
+
+            for scientific_name, data in object_classes_data.get('objectClasses', {}).get('classes', {}).items():
+                choices.append((scientific_name, data['name']))
+
+        except Exception:
+            pass
+
+        return choices
+
+
+    def get_ObjectClassField_field_kwargs(self, form_field):
+
+        kwargs = {
+            'choices' : self._get_object_class_choices(),
         }
 
         return kwargs

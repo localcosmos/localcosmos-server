@@ -19,6 +19,7 @@
 
 import os
 import json
+import re
 
 from collections import defaultdict
 from datetime import datetime, time, timezone as dt_timezone
@@ -43,11 +44,82 @@ custom_tree_model = taxonomy_models.TaxonTreeModel
 from app_kit.features.object_classes.models import ObjectClasses, ObjectClass, ObjectClassTaxon 
 
  
-from .beachexplorer_mapping import AWARDED_FOR_MAPPING, TAXA_MAP, OBJECT_CLASS_UNKNOWN, OBJECT_CLASS_NAMES
+from .beachexplorer_mapping import (
+    AWARDED_FOR_MAPPING,
+    MORPHOTYPE_NAMES,
+    OBJECT_CLASS_NAMES,
+    OBJECT_CLASS_UNKNOWN,
+    TAXA_MAP,
+)
 
 
 
 TARGET_OBSERVATION_FORM_NAME = 'Fundmeldung'
+CATEGORY_OBJECT_CLASS = 'object_class'
+CATEGORY_MORPHOTYPE = 'morphotype'
+
+
+def _extract_parenthetical_suffix(value):
+    match = re.search(r'\(([^()]*)\)\s*$', value or '')
+    if not match:
+        return None
+    return match.group(1).strip().casefold()
+
+
+def _extract_last_token(value):
+    value = (value or '').strip()
+    if not value:
+        return None
+    token = value.split()[-1].strip().strip('(),')
+    if not token:
+        return None
+    return token.casefold()
+
+
+def _build_legacy_morphotype_aliases():
+    aliases = {name.casefold(): name for name in MORPHOTYPE_NAMES.keys()}
+    aliases.update({
+        'seeball': 'pila marina',
+        'seaball': 'pila marina',
+        'polyp': 'polypus',
+        'eggs': 'ova',
+        'ovi': 'ova',
+        'ovum': 'ovum',
+        'male': 'masculi',
+        'female': 'feminae',
+        'young': 'iuvenilis',
+        'juv': 'iuvenilis',
+        'juvenile': 'iuvenilis',
+        'larva': 'larva',
+        'caterpillar': 'eruca',
+        'closed': 'clausa',
+        'dried': 'sicca',
+        'monstrosity': 'monstrum',
+    })
+
+    for legacy_name, taxa_map_entry in TAXA_MAP.items():
+        morphotype = taxa_map_entry.get('morphotype')
+        if not morphotype:
+            continue
+
+        candidates = [
+            _extract_parenthetical_suffix(legacy_name),
+            _extract_last_token(legacy_name),
+            (legacy_name or '').strip().casefold(),
+        ]
+
+        for candidate in candidates:
+            if not candidate:
+                continue
+            aliases.setdefault(candidate, morphotype)
+
+    return aliases
+
+
+LEGACY_MORPHOTYPE_ALIASES = _build_legacy_morphotype_aliases()
+LEGACY_MORPHOTYPES = tuple(
+    sorted(LEGACY_MORPHOTYPE_ALIASES.keys(), key=len, reverse=True)
+)
 
 class Command(BaseCommand):
     help = 'Import BeachExplorer observations and user points from Symfony legacy database.'
@@ -206,6 +278,11 @@ class Command(BaseCommand):
             'legacy_species_ids': set(),
             'determination_ids': [],
         })
+        morphotype_stats = {
+            'with_morphotype': 0,
+            'resolved': 0,
+            'unresolved': defaultdict(lambda: {'count': 0, 'determination_ids': []}),
+        }
 
         for legacy_observation in observations:
             stats['processed'] += 1
@@ -251,6 +328,8 @@ class Command(BaseCommand):
                     observation_form=observation_form,
                     observation_field_map=observation_field_map,
                     taxon_payload=taxon_payload,
+                    object_classes_feature=object_classes_feature,
+                    morphotype_stats=morphotype_stats,
                 )
 
                 if not dataset_data:
@@ -323,6 +402,27 @@ class Command(BaseCommand):
                     f'determination_ids=[{preview_ids}]'
                 )
 
+        self.stdout.write('')
+        total_morphotype = morphotype_stats['with_morphotype']
+        resolved_morphotype = morphotype_stats['resolved']
+        unresolved_morphotype_names = morphotype_stats['unresolved']
+        self.stdout.write(
+            f'Morphotype coverage: {resolved_morphotype}/{total_morphotype} resolved'
+            + ('' if not unresolved_morphotype_names else f', {len(unresolved_morphotype_names)} unique name(s) not found in ObjectClass')
+        )
+        if unresolved_morphotype_names:
+            for sci_name in sorted(unresolved_morphotype_names.keys()):
+                entry = unresolved_morphotype_names[sci_name]
+                preview_ids = ', '.join(str(pk) for pk in entry['determination_ids'][:10])
+                if len(entry['determination_ids']) > 10:
+                    preview_ids += ', ...'
+                self.stdout.write(
+                    self.style.WARNING(
+                        f'  - morphotype "{sci_name}": {entry["count"]}x not resolved '
+                        f'(determination_ids=[{preview_ids}])'
+                    )
+                )
+
         if not commit:
             self.stdout.write(
                 self.style.WARNING('Dry-run only. Re-run with --commit to persist changes.')
@@ -392,7 +492,7 @@ class Command(BaseCommand):
 
         return None
 
-    def _build_dataset_data(self, legacy_observation, observation_form, observation_field_map, taxon_payload=None):
+    def _build_dataset_data(self, legacy_observation, observation_form, observation_field_map, taxon_payload=None, object_classes_feature=None, morphotype_stats=None):
         data = {}
 
         taxon_field_uuid = self._find_observation_field_uuid(
@@ -429,16 +529,30 @@ class Command(BaseCommand):
         if amount_field_uuid and legacy_observation.get('amount') is not None:
             data[amount_field_uuid] = int(legacy_observation['amount'])
 
-        morphotype = self._extract_morphotype(legacy_observation.get('species_sciencename'))
+        legacy_sciencename = (legacy_observation.get('species_sciencename') or '').strip()
+        taxa_map_entry = TAXA_MAP.get(legacy_sciencename) or {}
+        morphotype_scientific_name = taxa_map_entry.get('morphotype') or self._extract_morphotype(legacy_sciencename)
 
         morphotype_field_uuid = self._find_observation_field_uuid(
             observation_field_map,
             labels=['Morphotype'],
         )
-        if morphotype_field_uuid and morphotype is not None:
-            data[morphotype_field_uuid] = morphotype
+        if morphotype_field_uuid and morphotype_scientific_name is not None:
+            if morphotype_stats is not None:
+                morphotype_stats['with_morphotype'] += 1
+            morphotype_obj = self._resolve_morphotype_instance(morphotype_scientific_name, object_classes_feature)
+            if morphotype_obj is not None:
+                data[morphotype_field_uuid] = morphotype_obj.pk
+                if morphotype_stats is not None:
+                    morphotype_stats['resolved'] += 1
+            elif morphotype_stats is not None:
+                entry = morphotype_stats['unresolved'][morphotype_scientific_name]
+                entry['count'] += 1
+                determination_id = legacy_observation.get('determination_id')
+                if determination_id is not None:
+                    entry['determination_ids'].append(determination_id)
 
-        condition_value = self._legacy_condition_value(morphotype)
+        condition_value = self._legacy_condition_value(legacy_sciencename, morphotype_scientific_name)
         condition_field_uuid = self._find_observation_field_uuid(
             observation_field_map,
             labels=['Zustand'],
@@ -479,23 +593,56 @@ class Command(BaseCommand):
             f'Species mapping pending for "{legacy_species_name}".'
         )
 
+    def _resolve_morphotype_instance(self, scientific_name, object_classes_feature=None):
+        if not scientific_name:
+            return None
+        qs = ObjectClass.objects.filter(
+            scientific_name=scientific_name,
+            category=CATEGORY_MORPHOTYPE,
+        )
+        if object_classes_feature is not None:
+            qs = qs.filter(object_classes=object_classes_feature)
+        return qs.first()
+
     def _extract_morphotype(self, scientific_name):
         if not scientific_name:
             return None
 
         name = scientific_name.strip()
+        mapped = TAXA_MAP.get(name) or {}
+        if mapped.get('morphotype'):
+            return mapped['morphotype']
+
+        lowered = name.casefold()
+
+        parenthetical = _extract_parenthetical_suffix(name)
+        if parenthetical and parenthetical in LEGACY_MORPHOTYPE_ALIASES:
+            return LEGACY_MORPHOTYPE_ALIASES[parenthetical]
+
+        last_token = _extract_last_token(name)
+        if last_token and last_token in LEGACY_MORPHOTYPE_ALIASES:
+            return LEGACY_MORPHOTYPE_ALIASES[last_token]
+
+        if lowered in LEGACY_MORPHOTYPE_ALIASES:
+            return LEGACY_MORPHOTYPE_ALIASES[lowered]
+
         for morphotype in sorted(LEGACY_MORPHOTYPES, key=len, reverse=True):
-            if name.endswith(morphotype):
-                return morphotype
+            if lowered.endswith(f'({morphotype})') or lowered.endswith(morphotype):
+                return LEGACY_MORPHOTYPE_ALIASES[morphotype]
 
         return None
 
-    def _legacy_condition_value(self, morphotype):
+    def _legacy_condition_value(self, scientific_name, morphotype):
+        mapped_taxon = TAXA_MAP.get(scientific_name) or {}
+        mapped_state = mapped_taxon.get('state')
+        if mapped_state is not None:
+            return mapped_state
+
         if not morphotype:
             return None
 
         mapped = TAXA_MAP.get(morphotype) or {}
-        return mapped.get('Zustand')
+        return mapped.get('state') or mapped.get('Zustand')
 
     def _build_temporal_payload(self, legacy_date):
         if not legacy_date:
@@ -666,7 +813,10 @@ class Command(BaseCommand):
             # If the map specifies an object_class, verify it exists
             mapped_object_class = taxa_map_entry.get('object_class')
             if mapped_object_class is not None:
-                oc_qs = ObjectClass.objects.filter(scientific_name=mapped_object_class)
+                oc_qs = ObjectClass.objects.filter(
+                    scientific_name=mapped_object_class,
+                    category=CATEGORY_OBJECT_CLASS,
+                )
                 if object_classes is not None:
                     oc_qs = oc_qs.filter(object_classes=object_classes)
                 if not oc_qs.exists():
@@ -735,16 +885,37 @@ class Command(BaseCommand):
                     self.style.ERROR(f"FAIL;{result['sciencename']};{result.get('new_taxon', '')};{result['detail']}")
                 )
 
+        all_results = ok + failed
+        oc_ok    = sum(1 for r in all_results if r.get('object_class_status') == 'ok')
+        oc_fail  = sum(1 for r in all_results if r.get('object_class_status') == 'fail')
+        oc_unset = sum(1 for r in all_results if r.get('object_class_status') == 'not_set')
+        mt_ok    = sum(1 for r in all_results if r.get('morphotype_status') == 'ok')
+        mt_fail  = sum(1 for r in all_results if r.get('morphotype_status') == 'fail')
+        mt_unset = sum(1 for r in all_results if r.get('morphotype_status') == 'not_set')
+
         self.stdout.write('')
         self.stdout.write(
             f'Summary: {len(ok)} OK, {len(failed)} failed '
             f'out of {len(sciencenames)} unique sciencenames.'
         )
+        self.stdout.write(
+            f'  Object class: {oc_ok} OK, {oc_fail} failed, {oc_unset} not set'
+        )
+        self.stdout.write(
+            f'  Morphotype:   {mt_ok} OK, {mt_fail} failed, {mt_unset} not set'
+        )
 
     def _check_single_taxon(self, sciencename, object_classes_feature=None):
         sciencename = (sciencename or '').strip()
         if not sciencename:
-            return {'status': 'FAIL', 'sciencename': '(empty)', 'new_taxon': '', 'detail': 'empty sciencename'}
+            return {
+                'status': 'FAIL',
+                'sciencename': '(empty)',
+                'new_taxon': '',
+                'detail': 'empty sciencename',
+                'object_class_status': 'not_set',
+                'morphotype_status': 'not_set',
+            }
 
         taxa_map_entry = TAXA_MAP.get(sciencename)
 
@@ -756,6 +927,8 @@ class Command(BaseCommand):
                     'sciencename': sciencename,
                     'new_taxon': '',
                     'detail': 'TAXA_MAP entry has no new_taxon set',
+                    'object_class_status': 'not_set',
+                    'morphotype_status': 'not_set',
                 }
 
             taxon = custom_tree_model.objects.filter(taxon_latname=lookup_name).first()
@@ -765,85 +938,142 @@ class Command(BaseCommand):
                     'sciencename': sciencename,
                     'new_taxon': lookup_name,
                     'detail': f'TAXA_MAP -> "{lookup_name}": taxon not found in taxonomy.sources.custom',
+                    'object_class_status': 'not_set',
+                    'morphotype_status': 'not_set',
                 }
 
             mapped_object_class = taxa_map_entry.get('object_class')
+            mapped_morphotype = taxa_map_entry.get('morphotype')
 
+            issues = []
+            object_class_status = 'not_set'
+            morphotype_status = 'not_set'
+
+            # --- object_class check ---
             if mapped_object_class == OBJECT_CLASS_UNKNOWN:
+                object_class_status = 'fail'
+                issues.append(
+                    f'TAXA_MAP -> "{lookup_name}": '
+                    'object_class is OBJECT_CLASS_UNKNOWN (placeholder) — needs to be set'
+                )
+            elif mapped_object_class is not None:
+                if mapped_object_class not in OBJECT_CLASS_NAMES:
+                    object_class_status = 'fail'
+                    issues.append(
+                        f'TAXA_MAP -> "{lookup_name}": '
+                        f'object_class "{mapped_object_class}" not in OBJECT_CLASS_NAMES'
+                    )
+                else:
+                    mapped_object_class_de = taxa_map_entry.get('object_class_de')
+                    if mapped_object_class_de is not None:
+                        expected_de = OBJECT_CLASS_NAMES[mapped_object_class]['name']
+                        if mapped_object_class_de != expected_de:
+                            object_class_status = 'fail'
+                            issues.append(
+                                f'TAXA_MAP -> "{lookup_name}": '
+                                f'object_class_de "{mapped_object_class_de}" does not match '
+                                f'OBJECT_CLASS_NAMES["{mapped_object_class}"] = "{expected_de}"'
+                            )
+
+                    if object_class_status != 'fail':
+                        oc_qs = ObjectClass.objects.filter(
+                            scientific_name=mapped_object_class,
+                            category=CATEGORY_OBJECT_CLASS,
+                        )
+                        if object_classes_feature is not None:
+                            oc_qs = oc_qs.filter(object_classes=object_classes_feature)
+                        if oc_qs.exists():
+                            object_class_status = 'ok'
+                        else:
+                            object_class_status = 'fail'
+                            scope = f' in "{object_classes_feature}"' if object_classes_feature else ''
+                            issues.append(
+                                f'TAXA_MAP -> "{lookup_name}": '
+                                f'object_class "{mapped_object_class}" not found{scope}'
+                            )
+
+            # --- morphotype check ---
+            if mapped_morphotype is not None:
+                if mapped_morphotype not in MORPHOTYPE_NAMES:
+                    morphotype_status = 'fail'
+                    issues.append(
+                        f'TAXA_MAP -> "{lookup_name}": '
+                        f'morphotype "{mapped_morphotype}" not in MORPHOTYPE_NAMES'
+                    )
+                else:
+                    morphotype_qs = ObjectClass.objects.filter(
+                        scientific_name=mapped_morphotype,
+                        category=CATEGORY_MORPHOTYPE,
+                    )
+                    if object_classes_feature is not None:
+                        morphotype_qs = morphotype_qs.filter(object_classes=object_classes_feature)
+                    if morphotype_qs.exists():
+                        morphotype_status = 'ok'
+                    else:
+                        morphotype_status = 'fail'
+                        scope = f' in "{object_classes_feature}"' if object_classes_feature else ''
+                        issues.append(
+                            f'TAXA_MAP -> "{lookup_name}": '
+                            f'morphotype "{mapped_morphotype}" not found{scope}'
+                        )
+
+            if issues:
                 return {
                     'status': 'FAIL',
                     'sciencename': sciencename,
                     'new_taxon': lookup_name,
-                    'detail': (
-                        f'TAXA_MAP -> "{lookup_name}": '
-                        'object_class is OBJECT_CLASS_UNKNOWN (placeholder) — needs to be set'
-                    ),
+                    'detail': '; '.join(issues),
+                    'object_class_status': object_class_status,
+                    'object_class_name': mapped_object_class,
+                    'morphotype_status': morphotype_status,
+                    'morphotype_name': mapped_morphotype,
                 }
-
-            if mapped_object_class is not None:
-                if mapped_object_class not in OBJECT_CLASS_NAMES:
-                    return {
-                        'status': 'FAIL',
-                        'sciencename': sciencename,
-                        'new_taxon': lookup_name,
-                        'detail': (
-                            f'TAXA_MAP -> "{lookup_name}": '
-                            f'object_class "{mapped_object_class}" not in OBJECT_CLASS_NAMES'
-                        ),
-                    }
-
-                mapped_object_class_de = taxa_map_entry.get('object_class_de')
-                if mapped_object_class_de is not None:
-                    expected_de = OBJECT_CLASS_NAMES[mapped_object_class]['name']
-                    if mapped_object_class_de != expected_de:
-                        return {
-                            'status': 'FAIL',
-                            'sciencename': sciencename,
-                            'new_taxon': lookup_name,
-                            'detail': (
-                                f'TAXA_MAP -> "{lookup_name}": '
-                                f'object_class_de "{mapped_object_class_de}" does not match '
-                                f'OBJECT_CLASS_NAMES["{mapped_object_class}"] = "{expected_de}"'
-                            ),
-                        }
-
-                oc_qs = ObjectClass.objects.filter(scientific_name=mapped_object_class)
-                if object_classes_feature is not None:
-                    oc_qs = oc_qs.filter(object_classes=object_classes_feature)
-                if not oc_qs.exists():
-                    scope = f' in "{object_classes_feature}"' if object_classes_feature else ''
-                    return {
-                        'status': 'FAIL',
-                        'sciencename': sciencename,
-                        'new_taxon': lookup_name,
-                        'detail': (
-                            f'TAXA_MAP -> "{lookup_name}": '
-                            f'object_class "{mapped_object_class}" not found{scope}'
-                        ),
-                    }
 
             detail_parts = [f'TAXA_MAP -> "{lookup_name}"']
             if mapped_object_class:
                 detail_parts.append(f'object_class: {mapped_object_class} OK')
-            morphotype = taxa_map_entry.get('morphotype')
-            if morphotype:
-                detail_parts.append(f'morphotype: {morphotype}')
+            if mapped_morphotype:
+                detail_parts.append(f'morphotype: {mapped_morphotype} OK')
 
             return {
                 'status': 'OK',
                 'sciencename': sciencename,
                 'new_taxon': lookup_name,
                 'detail': ' | '.join(detail_parts),
+                'object_class_status': object_class_status,
+                'object_class_name': mapped_object_class,
+                'morphotype_status': morphotype_status,
+                'morphotype_name': mapped_morphotype,
             }
 
         # Not in TAXA_MAP — direct lookup in taxonomy.sources.custom
         taxon = custom_tree_model.objects.filter(taxon_latname=sciencename).first()
         if taxon:
+            morphotype_name = self._extract_morphotype(sciencename)
+            morphotype_status = 'not_set'
+            if morphotype_name:
+                morphotype_qs = ObjectClass.objects.filter(
+                    scientific_name=morphotype_name,
+                    category=CATEGORY_MORPHOTYPE,
+                )
+                if object_classes_feature is not None:
+                    morphotype_qs = morphotype_qs.filter(object_classes=object_classes_feature)
+                morphotype_status = 'ok' if morphotype_qs.exists() else 'fail'
+
+            detail = 'direct lookup in taxonomy.sources.custom'
+            if morphotype_status == 'ok':
+                detail += f' | morphotype: {morphotype_name} OK'
+            elif morphotype_status == 'fail':
+                detail += f' | morphotype: {morphotype_name} NOT FOUND in ObjectClass'
+
             return {
-                'status': 'OK',
+                'status': 'FAIL' if morphotype_status == 'fail' else 'OK',
                 'sciencename': sciencename,
                 'new_taxon': sciencename,
-                'detail': 'direct lookup in taxonomy.sources.custom',
+                'detail': detail,
+                'object_class_status': 'not_set',
+                'morphotype_status': morphotype_status,
+                'morphotype_name': morphotype_name,
             }
 
         return {
@@ -851,6 +1081,8 @@ class Command(BaseCommand):
             'sciencename': sciencename,
             'new_taxon': '',
             'detail': 'not in TAXA_MAP and not found in taxonomy.sources.custom',
+            'object_class_status': 'not_set',
+            'morphotype_status': 'not_set',
         }
 
     def _fetch_unique_sciencenames(self, legacy_db_config, limit=None, only_legacy_user_id=None):
