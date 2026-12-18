@@ -373,6 +373,22 @@ class DatasetSerializer(DatasetRetrieveSerializer):
     def validate_PictureField(self, field, value):
         return value
 
+    def validate_MorphotypeField(self, field, value):
+        if value is not None and not isinstance(value, str):
+            message = self.get_invalid_datatype_error_message(field)
+            raise serializers.ValidationError(message)
+        required = field['definition']['required']
+        if required and not value:
+            message = self.get_required_field_error_message(field)
+            raise serializers.ValidationError(message)
+        choice_set = field['definition'].get('choiceSet')
+        if value and choice_set and value not in choice_set['classes']:
+            message = self.get_invalid_choice_error_message(field, value)
+            raise serializers.ValidationError(message)
+        return value
+
+    def validate_ObjectClassField(self, field, value):
+        return self.validate_MorphotypeField(field, value)
 
     # validations for choice fields
     # check if the value is contained by the field choices
@@ -486,14 +502,14 @@ class DatasetListSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Dataset
-        fields = ('uuid', 'taxon', 'coordinates', 'geographic_reference', 'timestamp', 'image_url', 'user', 'validation_step',
-            'is_valid', 'is_published')
+        fields = ('uuid', 'taxon', 'coordinates', 'geographic_reference', 'timestamp', 'image_url', 'user',
+            'validation_step', 'is_valid', 'is_published', 'morphotype', 'object_class')
 
 
 class DatasetFilterSerializer(serializers.Serializer):
 
     allowed_ordering_columns = ['id', 'pk', 'name_uuid', 'taxon_latname', 'timestamp',
-                                '-timestamp', '-pk']
+                                '-timestamp', '-pk', 'morphotype', 'object_class']
 
     filters = serializers.JSONField(write_only=True, required=False)
     order_by = serializers.CharField(write_only=True, required=False)

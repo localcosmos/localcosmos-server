@@ -1,4 +1,6 @@
 from django.db import models
+from django.db.models import Sum
+from django.db.models.functions import Coalesce
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.contrib.contenttypes.models import ContentType
@@ -29,6 +31,14 @@ class UserPointsManager(models.Manager):
 
         user_points.save()
         return user_points
+
+    def total_points_for_user(self, user, app=None):
+        queryset = self.filter(user=user)
+
+        if app is not None:
+            queryset = queryset.filter(app=app)
+
+        return queryset.aggregate(total_points=Coalesce(Sum('points'), 0))['total_points']
 
 
 class UserPoints(models.Model):

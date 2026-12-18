@@ -3,11 +3,27 @@
 	<div class="card-body">
 		<h5 class="card-title">
 			{% if dataset.taxon_latname %}
-				{% get_app_vernacular dataset.taxon as vernacular %}
-				{% if vernacular %}
-					{{ vernacular }} ({{ dataset.taxon_latname }})
+				{% get_app_vernacular dataset.taxon as taxon_vernacular %}
+				{% get_localized_object_class_name dataset.object_class as localized_object_class %}
+				{% get_localized_morphotype_name dataset.morphotype as localized_morphotype %}
+				{% if dataset.object_class or dataset.morphotype %}
+					{% if dataset.object_class %}
+						{{ localized_object_class }}
+					{% endif %}
+					{% if taxon_vernacular %}
+						{{ taxon_vernacular }}
+					{% else %}
+						{{ dataset.taxon_latname }}
+					{% endif %}
+					{% if dataset.morphotype %}
+						({{ localized_morphotype }})
+					{% endif %}
 				{% else %}
-					{{ dataset.taxon_latname }}
+					{% if taxon_vernacular %}
+						{{ taxon_vernacular }} ({{ dataset.taxon_latname }})
+					{% else %}
+						{{ dataset.taxon_latname }}
+					{% endif %}
 				{% endif %}
 			{% else %}
 				{% trans 'Observation without taxon' %}

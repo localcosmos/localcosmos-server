@@ -17,7 +17,9 @@ from rest_framework import serializers
 
 from django.utils import timezone
 
-import uuid, jsonschema
+import copy
+import uuid
+import jsonschema
 
 
 class TestObservationformSerializer(WithObservationForm, TestCase):
@@ -72,6 +74,31 @@ class TestObservationformSerializer(WithObservationForm, TestCase):
         self.assertTrue(qry.exists())
 
         self.assertEqual(observation_form.definition, self.observation_form_json)
+
+    @test_settings
+    def test_deserialize_embedded_taxon_extension_choices(self):
+        definition = copy.deepcopy(self.observation_form_json)
+
+        for form_field in definition['fields']:
+            if form_field['fieldClass'] in ('MorphotypeField', 'ObjectClassField'):
+                form_field['definition']['choices'] = [
+                    ['', '-------'],
+                    ['choice_1', 'Choice 1'],
+                ]
+                form_field['definition']['choiceSet'] = {
+                    'universalClasses': ['choice_1'],
+                    'classes': {
+                        'choice_1': {
+                            'name': 'Choice 1',
+                            'description': None,
+                        },
+                    },
+                    'taxonMap': {},
+                }
+
+        serializer = ObservationFormSerializer(data={'definition': definition})
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
 
 
 
@@ -214,6 +241,177 @@ class TestDatasetSerializer(WithObservationForm,  WithMedia, WithApp, TestCase):
         self.assertEqual(dataset.observation_form, observation_form)
         self.assertEqual(dataset.client_id, 'test client')
         self.assertEqual(dataset.platform, 'browser')
+
+
+class _NewFieldValidatorMixin(WithApp):
+    """Shared helpers for MorphotypeField / ObjectClassField validator tests."""
+
+    field_class = None
+    widget = None
+    label = None
+
+    def _make_field(self, required=False):
+        return {
+            'uuid': str(uuid.uuid4()),
+            'fieldClass': self.field_class,
+            'version': 1,
+            'role': self.field_class,
+            'definition': {
+                'widget': self.widget,
+                'required': required,
+                'isSticky': False,
+                'label': self.label,
+                'helpText': None,
+                'initial': None,
+            },
+            'position': 99,
+            'widgetAttrs': {},
+            'taxonomicRestrictions': [],
+        }
+
+    def _get_validator(self):
+        s = DatasetSerializer(self.app.uuid)
+        return getattr(s, 'validate_{0}'.format(self.field_class))
+
+    @test_settings
+    def test_valid_string_value(self):
+        field = self._make_field()
+        validate = self._get_validator()
+        result = validate(field, 'Lacerta agilis')
+        self.assertEqual(result, 'Lacerta agilis')
+
+    @test_settings
+    def test_none_value_not_required(self):
+        field = self._make_field(required=False)
+        validate = self._get_validator()
+        result = validate(field, None)
+        self.assertIsNone(result)
+
+    @test_settings
+    def test_non_string_value_raises(self):
+        field = self._make_field()
+        validate = self._get_validator()
+        with self.assertRaises(serializers.ValidationError):
+            validate(field, 123)
+
+    @test_settings
+    def test_required_empty_string_raises(self):
+        field = self._make_field(required=True)
+        validate = self._get_validator()
+        with self.assertRaises(serializers.ValidationError):
+            validate(field, '')
+
+    @test_settings
+    def test_required_none_raises(self):
+        field = self._make_field(required=True)
+        validate = self._get_validator()
+        with self.assertRaises(serializers.ValidationError):
+            validate(field, None)
+
+    @test_settings
+    def test_value_must_be_in_embedded_choice_set(self):
+        field = self._make_field()
+        field['definition']['choiceSet'] = {
+            'universalClasses': ['known_choice'],
+            'classes': {
+                'known_choice': {
+                    'name': 'Known choice',
+                    'description': None,
+                },
+            },
+            'taxonMap': {},
+        }
+        validate = self._get_validator()
+
+        self.assertEqual(validate(field, 'known_choice'), 'known_choice')
+        with self.assertRaises(serializers.ValidationError):
+            validate(field, 'unknown_choice')
+
+
+class TestValidateMorphotypeField(_NewFieldValidatorMixin, TestCase):
+    field_class = 'MorphotypeField'
+    widget = 'MorphotypeWidget'
+    label = 'Morphotyp'
+
+
+class TestValidateObjectClassField(_NewFieldValidatorMixin, TestCase):
+    field_class = 'ObjectClassField'
+    widget = 'ObjectClassWidget'
+    label = 'Objektklasse'
+
+
+class TestDatasetSerializerWithNewFields(WithObservationForm, WithMedia, WithApp, TestCase):
+    """Full-cycle tests: a dataset containing both new field types validates and round-trips."""
+
+    @test_settings
+    def test_deserialize_with_morphotype_and_objectclass(self):
+        observation_form = self.create_observation_form()
+        data_creator = DataCreator()
+
+        data = {
+            'observation_form': {
+                'uuid': self.observation_form_json['uuid'],
+                'version': self.observation_form_json['version'],
+            },
+            'data': data_creator.get_dataset_data(self.observation_form_json),
+            'client_id': 'test client',
+            'platform': 'browser',
+        }
+
+        serializer = DatasetSerializer(self.app.uuid, data=data)
+        is_valid = serializer.is_valid()
+        self.assertEqual(serializer.errors, {})
+
+        morphotype_uuid = self.observation_form_json['morphotypeField']
+        objectclass_uuid = self.observation_form_json['objectClassField']
+        self.assertEqual(serializer.validated_data['data'][morphotype_uuid], 'Lacerta agilis')
+        self.assertEqual(serializer.validated_data['data'][objectclass_uuid], 'Reptilia')
+
+    @test_settings
+    def test_invalid_morphotype_value_rejected(self):
+        observation_form = self.create_observation_form()
+        data_creator = DataCreator()
+        dataset_data = data_creator.get_dataset_data(self.observation_form_json)
+
+        morphotype_uuid = self.observation_form_json['morphotypeField']
+        dataset_data[morphotype_uuid] = 999  # not a string
+
+        data = {
+            'observation_form': {
+                'uuid': self.observation_form_json['uuid'],
+                'version': self.observation_form_json['version'],
+            },
+            'data': dataset_data,
+            'client_id': 'test client',
+            'platform': 'browser',
+        }
+
+        serializer = DatasetSerializer(self.app.uuid, data=data)
+        is_valid = serializer.is_valid()
+        self.assertFalse(is_valid)
+
+    @test_settings
+    def test_invalid_objectclass_value_rejected(self):
+        observation_form = self.create_observation_form()
+        data_creator = DataCreator()
+        dataset_data = data_creator.get_dataset_data(self.observation_form_json)
+
+        objectclass_uuid = self.observation_form_json['objectClassField']
+        dataset_data[objectclass_uuid] = 999  # not a string
+
+        data = {
+            'observation_form': {
+                'uuid': self.observation_form_json['uuid'],
+                'version': self.observation_form_json['version'],
+            },
+            'data': dataset_data,
+            'client_id': 'test client',
+            'platform': 'browser',
+        }
+
+        serializer = DatasetSerializer(self.app.uuid, data=data)
+        is_valid = serializer.is_valid()
+        self.assertFalse(is_valid)
 
 
 class TestDatasetImagesSerializer(WithObservationForm, WithMedia, WithApp, TestCase):

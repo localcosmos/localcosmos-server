@@ -39,17 +39,24 @@ class TestPolygonCategoryForm(WithApp, TestCase):
 class TestPolygonForm(TestCase):
 
     @test_settings
+    def test_form_contains_parent_area_name_field(self):
+        form = PolygonForm()
+        self.assertIn('parent_area_name', form.fields)
+
+    @test_settings
     def test_valid_geojson_string(self):
         form = PolygonForm(
             data={
                 'polygon': '{"type":"FeatureCollection","features":[]}',
                 'name': 'A polygon',
                 'code': 'P-1',
+                'parent_area_name': 'Ostsee',
             }
         )
 
         self.assertTrue(form.is_valid())
         self.assertEqual(form.cleaned_data['polygon'], '{"type":"FeatureCollection","features":[]}')
+        self.assertEqual(form.cleaned_data['parent_area_name'], 'Ostsee')
 
     @test_settings
     def test_invalid_geometry_raises_validation_error(self):

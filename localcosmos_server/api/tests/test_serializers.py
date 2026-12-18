@@ -265,6 +265,7 @@ class TestLocalcosmosPublicUserSerializer(WithUser, TestCase):
             'profile_picture': None,
             'date_joined': user.date_joined.strftime('%Y-%m-%dT%H:%M:%S.%fZ'), # '2023-12-15T13:20:30.210506Z'
             'dataset_count': 0,
+            'total_points': 0,
         }
 
         self.assertEqual(serializer.data, expected_data)

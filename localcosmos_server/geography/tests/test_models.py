@@ -123,3 +123,14 @@ class TestGeographyPolygon(WithApp, TestCase):
 		)
 
 		self.assertEqual(str(geography_polygon), '{0} (Test category)'.format(geography_polygon.pk))
+
+	def test_parent_area_name_persists(self):
+		geography_polygon = GeographyPolygon.objects.create(
+			app=self.app,
+			category=self.category,
+			name='Named polygon',
+			parent_area_name='Kreis E',
+			geometry=self.geometry,
+		)
+
+		self.assertEqual(geography_polygon.parent_area_name, 'Kreis E')

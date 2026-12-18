@@ -59,9 +59,9 @@
 			const max_nodes = 41;
 			const error_box = document.getElementById("polygon-error");
 
-			let initial_longitude = 30,
-				initial_latitude = 30,
-				initial_zoom = 3;
+			let initial_longitude = 0,
+				initial_latitude = 0,
+				initial_zoom = 10;
 
 			function updateFormField(event){
 
@@ -192,6 +192,15 @@
 						extent,
 					}),
 				});
+
+				const sourceExtent = source.getExtent();
+				if (source.getFeatures().length > 0 && sourceExtent && sourceExtent.every(Number.isFinite)) {
+					map.getView().fit(sourceExtent, {
+						padding: [30, 30, 30, 30],
+						maxZoom: 16,
+						duration: 200,
+					});
+				}
 
 				let snap;
 

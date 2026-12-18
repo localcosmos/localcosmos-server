@@ -37,6 +37,29 @@ class TestUserPointsManager(WithApp, WithUser, TestCase):
 		db_user_points = UserPoints.objects.get(pk=user_points.pk)
 		self.assertEqual(db_user_points.content_object, user)
 
+	@test_settings
+	def test_total_points_for_user(self):
+		user = self.create_user()
+
+		UserPoints.objects.award_user_points(self.app, user, 10, awarded_for='rule-a')
+		UserPoints.objects.award_user_points(self.app, user, 15, awarded_for='rule-b')
+
+		total_points = UserPoints.objects.total_points_for_user(user)
+
+		self.assertEqual(total_points, 25)
+		self.assertEqual(user.total_points(), 25)
+
+	@test_settings
+	def test_total_points_for_user_app_filter(self):
+		user = self.create_user()
+
+		UserPoints.objects.award_user_points(self.app, user, 10, awarded_for='rule-a')
+		UserPoints.objects.award_user_points(self.ao_app, user, 5, awarded_for='rule-b')
+
+		total_points = UserPoints.objects.total_points_for_user(user, app=self.app)
+
+		self.assertEqual(total_points, 10)
+
 
 class TestPointRule(WithApp, TestCase):
 

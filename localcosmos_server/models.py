@@ -206,6 +206,10 @@ class LocalcosmosUser(ServerContentImageMixin, AbstractUser):
         from localcosmos_server.datasets.models import Dataset
         return Dataset.objects.filter(user=self).count()
 
+    def total_points(self):
+        from localcosmos_server.achievements.models import UserPoints
+        return UserPoints.objects.total_points_for_user(self)
+
     # do not alter the delete method
     def delete(self, using=None, keep_parents=False):
 

@@ -57,6 +57,128 @@ class TestGetPolygonCategories(WithApp, WithUser, TestCase):
 
 
 @test_settings
+class TestGetCategoryPolygons(WithApp, WithUser, TestCase):
+
+    def setUp(self):
+        super().setUp()
+
+        self.superuser = self.create_superuser()
+        self.client.login(username=self.test_superuser_username, password=self.test_password)
+
+        self.ajax_headers = {
+            'HTTP_X_REQUESTED_WITH': 'XMLHttpRequest',
+        }
+
+        self.category = PolygonCategory.objects.create(
+            app=self.app,
+            name='Areas',
+        )
+
+        self.geometry = MultiPolygon(
+            Polygon(
+                (
+                    (0.0, 0.0),
+                    (0.0, 1000.0),
+                    (1000.0, 1000.0),
+                    (1000.0, 0.0),
+                    (0.0, 0.0),
+                ),
+                srid=3857,
+            ),
+            srid=3857,
+        )
+
+    def test_get_context_data_filters_polygons_by_name(self):
+        matching = GeographyPolygon.objects.create(
+            app=self.app,
+            category=self.category,
+            name='Baltic coast',
+            geometry=self.geometry,
+        )
+        GeographyPolygon.objects.create(
+            app=self.app,
+            category=self.category,
+            name='North sea',
+            geometry=self.geometry,
+        )
+
+        url_kwargs = {
+            'app_uid': self.app.uid,
+            'category_id': self.category.id,
+        }
+
+        response = self.client.get(
+            reverse('geography:get_category_polygons', kwargs=url_kwargs),
+            {'polygon_search': 'baltic'},
+            **self.ajax_headers
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context['polygon_search_term'], 'baltic')
+        self.assertEqual(list(response.context['polygons_queryset']), [matching])
+
+    def test_get_context_data_filters_polygons_by_code(self):
+        matching = GeographyPolygon.objects.create(
+            app=self.app,
+            category=self.category,
+            name='No match in name',
+            code='BE-1234',
+            geometry=self.geometry,
+        )
+        GeographyPolygon.objects.create(
+            app=self.app,
+            category=self.category,
+            name='Other',
+            code='XX-9999',
+            geometry=self.geometry,
+        )
+
+        url_kwargs = {
+            'app_uid': self.app.uid,
+            'category_id': self.category.id,
+        }
+
+        response = self.client.get(
+            reverse('geography:get_category_polygons', kwargs=url_kwargs),
+            {'polygon_search': 'be-12'},
+            **self.ajax_headers
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(list(response.context['polygons_queryset']), [matching])
+
+    def test_get_context_data_filters_polygons_by_parent_area_name(self):
+        matching = GeographyPolygon.objects.create(
+            app=self.app,
+            category=self.category,
+            name='No match in name',
+            parent_area_name='Schleswig-Holstein',
+            geometry=self.geometry,
+        )
+        GeographyPolygon.objects.create(
+            app=self.app,
+            category=self.category,
+            name='Other',
+            parent_area_name='Bayern',
+            geometry=self.geometry,
+        )
+
+        url_kwargs = {
+            'app_uid': self.app.uid,
+            'category_id': self.category.id,
+        }
+
+        response = self.client.get(
+            reverse('geography:get_category_polygons', kwargs=url_kwargs),
+            {'polygon_search': 'holstein'},
+            **self.ajax_headers
+        )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(list(response.context['polygons_queryset']), [matching])
+
+
+@test_settings
 class TestManagePolygon(WithApp, WithUser, TestCase):
 
     def setUp(self):
@@ -79,6 +201,7 @@ class TestManagePolygon(WithApp, WithUser, TestCase):
             category=self.category,
             name='Polygon one',
             code='P-1',
+            parent_area_name='Kreis A',
             geometry=self.get_geometry_3857(500000.0, 6000000.0),
         )
 
@@ -137,6 +260,7 @@ class TestManagePolygon(WithApp, WithUser, TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertIn('geojson_geometry_4326', response.context)
+        self.assertEqual(response.context['form'].initial['parent_area_name'], 'Kreis A')
 
         ring = response.context['geojson_geometry_4326']['features'][0]['geometry']['coordinates'][0]
         for lon, lat in ring:
@@ -153,6 +277,7 @@ class TestManagePolygon(WithApp, WithUser, TestCase):
         post_data = {
             'name': 'New polygon',
             'code': 'NEW-1',
+            'parent_area_name': 'Kreis B',
             'polygon': payload,
         }
 
@@ -163,6 +288,7 @@ class TestManagePolygon(WithApp, WithUser, TestCase):
 
         created = GeographyPolygon.objects.get(app=self.app, category=self.category, code='NEW-1')
         self.assertEqual(created.geometry.srid, 3857)
+        self.assertEqual(created.parent_area_name, 'Kreis B')
 
     def test_post_edit_polygon_consecutive_saves_return_fresh_geometry(self):
         url_kwargs = {
@@ -179,6 +305,7 @@ class TestManagePolygon(WithApp, WithUser, TestCase):
             {
                 'name': 'Polygon one',
                 'code': 'P-1',
+                'parent_area_name': 'Kreis C',
                 'polygon': first_payload,
             },
             **self.ajax_headers
@@ -191,6 +318,7 @@ class TestManagePolygon(WithApp, WithUser, TestCase):
             {
                 'name': 'Polygon one',
                 'code': 'P-1',
+                'parent_area_name': 'Kreis D',
                 'polygon': second_payload,
             },
             **self.ajax_headers
@@ -208,3 +336,4 @@ class TestManagePolygon(WithApp, WithUser, TestCase):
 
         self.existing_polygon.refresh_from_db()
         self.assertEqual(self.existing_polygon.geometry.srid, 3857)
+        self.assertEqual(self.existing_polygon.parent_area_name, 'Kreis D')

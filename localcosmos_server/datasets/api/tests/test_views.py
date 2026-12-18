@@ -323,6 +323,34 @@ class TestListCreateDataset(WithDatasetPostData, WithObservationForm, WithMedia,
         _dataset = response.data['results'][0]
         self.assertEqual(_dataset['uuid'], str(dataset.uuid))
 
+    @test_settings
+    def test_get_dataset_images_by_taxon(self):
+        observation_form = self.create_observation_form()
+        dataset = self.create_dataset(observation_form=observation_form)
+        dataset.taxon_source = 'taxonomy.sources.custom'
+        dataset.taxon_nuid = '00100800202r00t'
+        dataset.save(update_fields=['taxon_source', 'taxon_nuid'])
+        self.create_dataset_image(dataset)
+
+        matching_dataset = self.create_dataset(observation_form=observation_form)
+        matching_dataset.taxon_source = 'taxonomy.sources.custom'
+        matching_dataset.taxon_nuid = '00100800202r00t'
+        matching_dataset.save(update_fields=['taxon_source', 'taxon_nuid'])
+        self.create_dataset_image(matching_dataset)
+
+        url = reverse(
+            'api_dataset_images_by_taxon',
+            kwargs={'app_uuid': self.app.uuid},
+        )
+        response = self.client.get(url, {
+            'taxon_source': 'taxonomy.sources.custom',
+            'taxon_nuid': '00100800202r00t',
+            'exclude_uuid': dataset.uuid,
+        }, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(response.data['images']), 1)
+
         # retrieves all datasets
         response = self.client.get(url, format='json')
         self.assertEqual(response.status_code, status.HTTP_200_OK)
@@ -358,6 +386,7 @@ class TestListCreateDataset(WithDatasetPostData, WithObservationForm, WithMedia,
         #print(response.data)
         _dataset = response.data['results'][0]
         self.assertEqual(_dataset['uuid'], str(dataset.uuid))
+
 
 
 

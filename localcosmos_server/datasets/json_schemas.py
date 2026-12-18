@@ -45,7 +45,9 @@ OBSERVATION_FORM_SCHEMA = {
                     { "$ref": "#/$defs/MultipleChoiceField" },
                     { "$ref": "#/$defs/DateTimeJSONField" },
                     { "$ref": "#/$defs/BooleanField" },
-                    { "$ref": "#/$defs/PictureField" }
+                    { "$ref": "#/$defs/PictureField" },
+                    { "$ref": "#/$defs/MorphotypeField" },
+                    { "$ref": "#/$defs/ObjectClassField" }
                 ]
             }
         },
@@ -63,6 +65,12 @@ OBSERVATION_FORM_SCHEMA = {
         },
         "temporalReference": {
             "description": "The uuid of the temporal reference field of this observation form"
+        },
+        "morphotypeField": {
+            "description": "The uuid of the morphotype field of this observation form"
+        },
+        "objectClassField": {
+            "description": "The uuid of the object class field of this observation form"
         }
     },
     "required": [ "uuid", "version", "name", "slug", "fields", "taxonomicReference", "geographicReference",
@@ -81,7 +89,7 @@ OBSERVATION_FORM_SCHEMA = {
                     "type": "string"
                 },
                 "taxonAuthor": {
-                    "type": "string"
+                    "oneOf": [{"type": "string"}, {"type": "null"}]
                 },
                 "nameUuid": {
                     "type": "string",
@@ -140,6 +148,42 @@ OBSERVATION_FORM_SCHEMA = {
                     
                 }
             },
+        },
+        "TaxonExtensionChoiceSet": {
+            "type": "object",
+            "properties": {
+                "universalClasses": {
+                    "type": "array",
+                    "items": {"type": "string"}
+                },
+                "classes": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "description": {
+                                "oneOf": [
+                                    {"type": "string"},
+                                    {"type": "null"}
+                                ]
+                            }
+                        },
+                        "required": ["name", "description"]
+                    }
+                },
+                "taxonMap": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "array",
+                            "items": {"type": "string"}
+                        }
+                    }
+                }
+            },
+            "required": ["universalClasses", "classes", "taxonMap"]
         },
         "TaxonField": {
             "type": "object",
@@ -607,6 +651,102 @@ OBSERVATION_FORM_SCHEMA = {
                     "type": "object"
                 }
             }
+        },
+        "MorphotypeField": {
+            "type": "object",
+            "allOf": [
+                { "$ref": "#/$defs/FieldBase"}
+            ],
+            "properties": {
+                "fieldClass": {
+                    "type": "string",
+                    "enum": ["MorphotypeField"]
+                },
+                "role": {
+                    "type": "string",
+                    "enum": ["morphotype"]
+                },
+                "definition" : {
+                    "type": "object",
+                    "allOf" : [
+                        { "$ref": "#/$defs/FieldDefinitionBase" }
+                    ],
+                    "properties": {
+                        "widget": {
+                            "type": "string",
+                            "enum": ["MorphotypeWidget"]
+                        },
+                        "choices": {
+                            "type": "array",
+                            "items": {
+                                "type": "array",
+                                "prefixItems": [
+                                    {"type": "string"},
+                                    {"type": "string"}
+                                ],
+                                "minItems": 2,
+                                "maxItems": 2
+                            }
+                        },
+                        "choiceSet": {
+                            "$ref": "#/$defs/TaxonExtensionChoiceSet"
+                        }
+                    },
+                    "required" : ["widget", "label"]
+                },
+                "widgetAttrs": {
+                    "type": "object"
+                }
+            },
+            "required": ["uuid", "fieldClass", "version", "role", "definition", "position"]
+        },
+        "ObjectClassField": {
+            "type": "object",
+            "allOf": [
+                { "$ref": "#/$defs/FieldBase"}
+            ],
+            "properties": {
+                "fieldClass": {
+                    "type": "string",
+                    "enum": ["ObjectClassField"]
+                },
+                "role": {
+                    "type": "string",
+                    "enum": ["objectClass"]
+                },
+                "definition" : {
+                    "type": "object",
+                    "allOf" : [
+                        { "$ref": "#/$defs/FieldDefinitionBase" }
+                    ],
+                    "properties": {
+                        "widget": {
+                            "type": "string",
+                            "enum": ["ObjectClassWidget"]
+                        },
+                        "choices": {
+                            "type": "array",
+                            "items": {
+                                "type": "array",
+                                "prefixItems": [
+                                    {"type": "string"},
+                                    {"type": "string"}
+                                ],
+                                "minItems": 2,
+                                "maxItems": 2
+                            }
+                        },
+                        "choiceSet": {
+                            "$ref": "#/$defs/TaxonExtensionChoiceSet"
+                        }
+                    },
+                    "required" : ["widget", "label"]
+                },
+                "widgetAttrs": {
+                    "type": "object"
+                }
+            },
+            "required": ["uuid", "fieldClass", "version", "role", "definition", "position"]
         }
     }
 }
@@ -772,7 +912,7 @@ TAXON_JSON_SCHEMA = {
             "type": "string"
         },
         "taxonAuthor": {
-            "type": "string"
+            "oneOf": [{"type": "string"}, {"type": "null"}]
         },
         "taxonNuid": {
             "type": "string"
@@ -801,7 +941,7 @@ DATASET_FILTERS_SCHEMA = {
             "properties": {
                 "column": {
                     "type": "string",
-                    "enum": ["name_uuid", "taxon_latname", "taxon_author", "taxon_nuid"]
+                    "enum": ["name_uuid", "taxon_latname", "taxon_author", "taxon_nuid", "morphotype", "object_class"]
                 },
                 "value": {
                     "type": "string"

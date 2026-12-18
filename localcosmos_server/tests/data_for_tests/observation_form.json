@@ -302,6 +302,42 @@
             "position": 14,
             "widgetAttrs": {},
             "taxonomicRestrictions": []
+        },
+        {
+            "uuid": "f1a2b3c4-d5e6-4789-a012-b3c4d5e6f7a8",
+            "fieldClass": "MorphotypeField",
+            "version": 1,
+            "role": "morphotype",
+            "definition": {
+                "widget": "MorphotypeWidget",
+                "required": false,
+                "isSticky": false,
+                "label": "Morphotyp",
+                "helpText": null,
+                "initial": null,
+                "unit": null
+            },
+            "position": 15,
+            "widgetAttrs": {},
+            "taxonomicRestrictions": []
+        },
+        {
+            "uuid": "a2b3c4d5-e6f7-4890-b123-c4d5e6f7a8b9",
+            "fieldClass": "ObjectClassField",
+            "version": 1,
+            "role": "objectClass",
+            "definition": {
+                "widget": "ObjectClassWidget",
+                "required": false,
+                "isSticky": false,
+                "label": "Objektklasse",
+                "helpText": null,
+                "initial": null,
+                "unit": null
+            },
+            "position": 16,
+            "widgetAttrs": {},
+            "taxonomicRestrictions": []
         }
     ],
     "taxonomicRestrictions": [
@@ -316,5 +352,7 @@
     ],
     "taxonomicReference": "e615177e-b1ec-4a72-9a36-b895534e2c76",
     "geographicReference": "8570106e-4aca-4945-8288-1da449dc4e30",
-    "temporalReference": "77bc6cb8-ac35-4dc9-812c-a769c186b82f"
+    "temporalReference": "77bc6cb8-ac35-4dc9-812c-a769c186b82f",
+    "morphotypeField": "f1a2b3c4-d5e6-4789-a012-b3c4d5e6f7a8",
+    "objectClassField": "a2b3c4d5-e6f7-4890-b123-c4d5e6f7a8b9"
 }

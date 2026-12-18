@@ -285,6 +285,12 @@ class DataCreator:
 
     def get_PictureField_test_data(self, field, alternative_data=False):
         return None
+
+    def get_MorphotypeField_test_data(self, field, alternative_data=False):
+        return 'Lacerta agilis'
+
+    def get_ObjectClassField_test_data(self, field, alternative_data=False):
+        return 'Reptilia'
         
 
 # create a set of all possible subdics

@@ -4,9 +4,14 @@ from django.contrib.auth import get_user_model
 from localcosmos_server.tests.mixins import (WithObservationForm, WithApp, WithUser)
 
 from io import StringIO
+import json
+import os
+import tempfile
 from unittest.mock import patch, MagicMock
+from urllib.error import HTTPError
 
 from django.core.management import call_command
+from django.core.management.base import CommandError
 
 from localcosmos_server.datasets.models import ObservationForm, Dataset
 
@@ -14,6 +19,559 @@ from localcosmos_server.models import App
 
 from localcosmos_server.management.commands.create_test_datasets import DATASET_COUNT
 from localcosmos_server.management.commands.import_symfony_users import Command as ImportSymfonyUsersCommand
+from localcosmos_server.management.commands.import_beachexplorer_observations import (
+    Command as ImportBeachExplorerObservationsCommand,
+)
+
+
+class TestImportBeachExplorerObservationHelpers(TestCase):
+
+    def setUp(self):
+        self.cmd = ImportBeachExplorerObservationsCommand()
+        self.cmd.stdout = StringIO()
+        self.cmd._swap_point_coordinates = True
+
+    def test_object_class_and_morphotype_data_use_scientific_names(self):
+        field_map = {
+            'by_role': {
+                'morphotype': 'morphotype-field',
+                'objectClass': 'object-class-field',
+            },
+            'by_label': {},
+        }
+        legacy_observation = {
+            'species_sciencename': 'Legacy species',
+            'observation_date': None,
+            'point_geojson': None,
+        }
+
+        morphotype = MagicMock(scientific_name='pila marina')
+        object_class = MagicMock(scientific_name='fragmentum')
+
+        with patch(
+            'localcosmos_server.management.commands.import_beachexplorer_observations.TAXA_MAP',
+            {
+                'Legacy species': {
+                    'morphotype': 'pila marina',
+                    'object_class': 'fragmentum',
+                },
+            },
+        ), patch.object(
+            self.cmd,
+            '_resolve_morphotype_instance',
+            return_value=morphotype,
+        ), patch.object(
+            self.cmd,
+            '_resolve_object_class_instance',
+            return_value=object_class,
+        ):
+            data = self.cmd._build_dataset_data(
+                legacy_observation=legacy_observation,
+                observation_form=None,
+                observation_field_map=field_map,
+            )
+
+        self.assertEqual(data['morphotype-field'], 'pila marina')
+        self.assertEqual(data['object-class-field'], 'fragmentum')
+
+    def test_build_dataset_data_uses_form_level_morphotype_and_object_class_fields(self):
+        field_map = {
+            'by_role': {},
+            'by_label': {},
+        }
+        legacy_observation = {
+            'species_sciencename': 'Legacy species',
+            'observation_date': None,
+            'point_geojson': None,
+        }
+        observation_form = MagicMock()
+        observation_form.definition = {
+            'morphotypeField': 'morphotype-field',
+            'objectClassField': 'object-class-field',
+            'fields': [
+                {'uuid': 'morphotype-field'},
+                {'uuid': 'object-class-field'},
+            ],
+        }
+
+        morphotype = MagicMock(scientific_name='pila marina')
+        object_class = MagicMock(scientific_name='fragmentum')
+
+        with patch(
+            'localcosmos_server.management.commands.import_beachexplorer_observations.TAXA_MAP',
+            {
+                'Legacy species': {
+                    'morphotype': 'pila marina',
+                    'object_class': 'fragmentum',
+                },
+            },
+        ), patch.object(
+            self.cmd,
+            '_resolve_morphotype_instance',
+            return_value=morphotype,
+        ), patch.object(
+            self.cmd,
+            '_resolve_object_class_instance',
+            return_value=object_class,
+        ):
+            data = self.cmd._build_dataset_data(
+                legacy_observation=legacy_observation,
+                observation_form=observation_form,
+                observation_field_map=field_map,
+            )
+
+        self.assertEqual(data['morphotype-field'], 'pila marina')
+        self.assertEqual(data['object-class-field'], 'fragmentum')
+
+    def test_build_dataset_data_rejects_values_missing_from_embedded_choice_sets(self):
+        field_map = {
+            'by_role': {
+                'morphotype': 'morphotype-field',
+                'objectClass': 'object-class-field',
+            },
+            'by_label': {},
+        }
+        legacy_observation = {
+            'species_sciencename': 'Legacy species',
+            'observation_date': None,
+            'point_geojson': None,
+        }
+        observation_form = MagicMock()
+        observation_form.definition = {
+            'fields': [
+                {
+                    'uuid': 'morphotype-field',
+                    'definition': {
+                        'choiceSet': {
+                            'universalClasses': [],
+                            'classes': {},
+                            'taxonMap': {},
+                        },
+                    },
+                },
+                {
+                    'uuid': 'object-class-field',
+                    'definition': {
+                        'choices': [
+                            ['', '-------'],
+                            ['different object class', 'Different object class'],
+                        ],
+                    },
+                },
+            ],
+        }
+
+        with patch(
+            'localcosmos_server.management.commands.import_beachexplorer_observations.TAXA_MAP',
+            {
+                'Legacy species': {
+                    'morphotype': 'pila marina',
+                    'object_class': 'fragmentum',
+                },
+            },
+        ), patch.object(
+            self.cmd,
+            '_resolve_morphotype_instance',
+            return_value=MagicMock(scientific_name='pila marina'),
+        ), patch.object(
+            self.cmd,
+            '_resolve_object_class_instance',
+            return_value=MagicMock(scientific_name='fragmentum'),
+        ):
+            data = self.cmd._build_dataset_data(
+                legacy_observation=legacy_observation,
+                observation_form=observation_form,
+                observation_field_map=field_map,
+            )
+
+        self.assertNotIn('morphotype-field', data)
+        self.assertNotIn('object-class-field', data)
+
+    def test_format_bytes(self):
+        self.assertEqual(self.cmd._format_bytes(512), '512 B')
+        self.assertEqual(self.cmd._format_bytes(1536), '1.50 KB')
+        self.assertEqual(self.cmd._format_bytes(1048576), '1.00 MB')
+
+    def test_format_legacy_user_reference(self):
+        reference = self.cmd._format_legacy_user_reference({
+            'legacy_user_id': 14,
+            'legacy_username': 'admin',
+            'legacy_firstname': 'Sys',
+            'legacy_lastname': 'Admin',
+        })
+        self.assertEqual(
+            reference,
+            'legacy_user_id=14; username=admin, name=Sys Admin',
+        )
+
+    def test_build_legacy_client_id_prefers_legacy_user_id(self):
+        client_id = self.cmd._build_legacy_client_id({
+            'determination_id': 386,
+            'legacy_user_id': 14,
+            'legacy_deletedby': 'admin',
+        })
+        self.assertEqual(client_id, 'legacy-symfony-user-14')
+
+    def test_build_legacy_client_id_uses_determination_when_no_user(self):
+        client_id = self.cmd._build_legacy_client_id({
+            'determination_id': 386,
+            'legacy_user_id': None,
+            'legacy_deletedby': None,
+        })
+        self.assertEqual(client_id, 'legacy-determination-386')
+
+    def test_import_missing_images_requires_commit(self):
+        with self.assertRaises(CommandError):
+            self.cmd.handle(
+                commit=False,
+                dry_run=False,
+                limit=None,
+                only_legacy_user_id=None,
+                check_taxa=False,
+                check_observation_form=False,
+                check_observation_users=False,
+                count_image_sizes=False,
+                import_missing_images=True,
+                app_name='BeachExplorer',
+                observation_form_name='Fundmeldung',
+                legacy_host='localhost',
+                legacy_port=5432,
+                legacy_name='legacy',
+                legacy_user='postgres',
+                legacy_password='postgres',
+                legacy_sslmode=None,
+                legacy_image_root=None,
+                legacy_image_base_url='https://balticexplorer.org/legacy-images/',
+            )
+
+    def test_import_missing_images_requires_image_source(self):
+        with self.assertRaises(CommandError):
+            self.cmd.handle(
+                commit=True,
+                dry_run=False,
+                limit=None,
+                only_legacy_user_id=None,
+                check_taxa=False,
+                check_observation_form=False,
+                check_observation_users=False,
+                count_image_sizes=False,
+                import_missing_images=True,
+                app_name='BeachExplorer',
+                observation_form_name='Fundmeldung',
+                legacy_host='localhost',
+                legacy_port=5432,
+                legacy_name='legacy',
+                legacy_user='postgres',
+                legacy_password='postgres',
+                legacy_sslmode=None,
+                legacy_image_root=None,
+                legacy_image_base_url=None,
+            )
+
+    def test_legacy_distance_values_match_observation_form_choices(self):
+        self.assertEqual(self.cmd._legacy_distance_value(0), '0-10')
+        self.assertEqual(self.cmd._legacy_distance_value(1), '10-100')
+        self.assertEqual(self.cmd._legacy_distance_value(2), '100-1000')
+        self.assertEqual(self.cmd._legacy_distance_value(3), '1000+')
+        self.assertIsNone(self.cmd._legacy_distance_value(None))
+
+    def test_build_legacy_comment_uses_legacy_comments(self):
+        comment = self.cmd._build_legacy_comment(
+            {
+                'determination_id': 123,
+                'legacy_comments': 'First comment\nSecond comment',
+            },
+            taxon_payload={'scientific_name': 'Test species'},
+        )
+        self.assertEqual(comment, 'First comment\nSecond comment')
+
+    def test_build_legacy_comment_returns_none_without_legacy_comments(self):
+        comment = self.cmd._build_legacy_comment(
+            {
+                'determination_id': 123,
+                'legacy_comments': None,
+                'species_sciencename': 'Test species',
+            },
+            taxon_payload=None,
+        )
+        self.assertIsNone(comment)
+
+    def test_build_dataset_data_strips_non_form_keys(self):
+        observation_form = MagicMock()
+        observation_form.definition = {
+            'fields': [
+                {'uuid': 'taxon-field'},
+                {'uuid': 'date-field'},
+            ]
+        }
+        field_map = {
+            'by_role': {
+                'taxonomicReference': 'taxon-field',
+                'temporalReference': 'date-field',
+            },
+            'by_label': {},
+        }
+        legacy_observation = {
+            'species_sciencename': 'Legacy species',
+            'observation_date': None,
+            'point_geojson': None,
+        }
+
+        data = self.cmd._build_dataset_data(
+            legacy_observation=legacy_observation,
+            observation_form=observation_form,
+            observation_field_map=field_map,
+            taxon_payload={
+                'taxonSource': 'taxonomy.sources.custom',
+                'taxonNuid': '001',
+                'taxonLatname': 'Legacy species',
+                'nameUuid': 'uuid',
+            },
+        )
+
+        self.assertIn('taxon-field', data)
+        self.assertNotIn('legacyImport', data)
+
+    def test_build_dataset_legacy_data(self):
+        legacy_observation = {
+            'determination_id': 123,
+            'legacy_user_id': 5,
+            'legacy_species_id': 7,
+            'species_sciencename': 'Legacy species',
+            'legacy_status': 1,
+            'legacy_type': 2,
+            'oldspeciesids': '1,2',
+            'address': 'Beach',
+            'distance': 10,
+            'legacy_comments': 'comment',
+        }
+        legacy_data = self.cmd._build_dataset_legacy_data(
+            legacy_observation=legacy_observation,
+            taxon_payload={'taxonLatname': 'Legacy species'},
+        )
+        self.assertEqual(legacy_data['determinationId'], 123)
+        self.assertEqual(legacy_data['legacyUserId'], 5)
+        self.assertTrue(legacy_data['speciesMatched'])
+
+    def test_build_point_feature_normalizes_legacy_coordinate_order_by_default(self):
+        point_feature = self.cmd._build_point_feature({
+            'type': 'Point',
+            'coordinates': [54.9, 8.2],
+        })
+        self.assertEqual(point_feature['geometry']['coordinates'], [8.2, 54.9])
+
+    def test_build_point_feature_swaps_coordinates_when_enabled(self):
+        self.cmd._swap_point_coordinates = True
+        point_feature = self.cmd._build_point_feature({
+            'type': 'Point',
+            'coordinates': [54.9, 8.2],
+        })
+        self.assertEqual(point_feature['geometry']['coordinates'], [8.2, 54.9])
+
+    def test_seaball_mapping_does_not_create_morphotype(self):
+        self.assertIsNone(self.cmd._extract_morphotype('Obelia (seaball)'))
+        self.assertIsNone(self.cmd._extract_morphotype('Elymus pycnanthus (seaball)'))
+
+    def test_finds_observation_form_in_app_files(self):
+        with tempfile.TemporaryDirectory() as app_root:
+            form_path = os.path.join(app_root, 'fundmeldung.json')
+            form_definition = {
+                'uuid': 'abc6dd8a-dc1c-4382-9218-f8ab739d82cc',
+                'version': 1,
+                'name': 'Fundmeldung',
+                'fields': [],
+            }
+            with open(form_path, 'w', encoding='utf-8') as form_file:
+                json.dump(form_definition, form_file)
+
+            app = MagicMock()
+            app.get_installed_app_path.return_value = app_root
+            app.get_features.return_value = {
+                'GenericForm': {'list': [{'path': '/fundmeldung.json'}]},
+            }
+
+            definition, source_path = self.cmd._find_observation_form_in_app_files(
+                app,
+                'Fundmeldung',
+            )
+
+        self.assertEqual(definition, form_definition)
+        self.assertTrue(source_path.endswith('fundmeldung.json'))
+        app.get_installed_app_path.assert_called_once_with('review')
+        app.get_features.assert_called_once_with(app_state='review')
+
+    def test_get_observation_form_prefers_app_file_over_database(self):
+        database_definition = {
+            'uuid': 'abc6dd8a-dc1c-4382-9218-f8ab739d82cc',
+            'version': 1,
+            'name': 'Fundmeldung',
+        }
+        ObservationForm.objects.create(
+            uuid=database_definition['uuid'],
+            version=database_definition['version'],
+            definition=database_definition,
+        )
+        app_definition = {
+            **database_definition,
+            'version': 2,
+        }
+        app = MagicMock(name='BeachExplorer')
+
+        with patch.object(
+            self.cmd,
+            '_find_observation_form_in_app_files',
+            return_value=(app_definition, '/app/fundmeldung.json'),
+        ):
+            observation_form = self.cmd._get_observation_form(
+                'Fundmeldung',
+                app=app,
+            )
+
+        self.assertEqual(observation_form.version, 2)
+        self.assertEqual(observation_form.definition, app_definition)
+        self.assertEqual(observation_form.app_file_source, '/app/fundmeldung.json')
+
+    def test_report_image_progress_every_ten_images(self):
+        self.cmd._count_image_sizes_progress = {
+            'checked': 0,
+            'found': 0,
+            'not_found': 0,
+            'known_bytes': 0,
+        }
+
+        for index in range(10):
+            self.cmd._report_image_progress({
+                'found': index < 7,
+                'size': 1024 if index < 7 else None,
+            })
+
+        output = self.cmd.stdout.getvalue()
+        self.assertIn(
+            'Checked 10 images: 7 found, 3 not found, known size 7168 bytes',
+            output,
+        )
+
+    def test_run_count_image_sizes_reports_found_and_missing(self):
+        observations = [{'determination_id': 1}, {'determination_id': 2}]
+        images = {
+            1: [{'found': True, 'size': 1024}],
+            2: [{'found': False, 'size': None}],
+        }
+
+        with patch.object(
+            self.cmd,
+            '_fetch_symfony_observations',
+            return_value=observations,
+        ), patch.object(
+            self.cmd,
+            '_fetch_symfony_determination_images',
+            return_value=images,
+        ):
+            self.cmd._run_count_image_sizes(
+                legacy_db_config={'host': 'legacy'},
+                image_root='/tmp',
+            )
+
+        output = self.cmd.stdout.getvalue()
+        self.assertIn('Image records: 2', output)
+        self.assertIn('Images found: 1', output)
+        self.assertIn('Images not found: 1', output)
+        self.assertIn('Observations with images: 1', output)
+        self.assertIn('Known size of found images:', output)
+
+    def test_has_legacy_image_links(self):
+        self.assertTrue(self.cmd._has_legacy_image_links([{'found': False}]))
+        self.assertFalse(self.cmd._has_legacy_image_links([]))
+
+    def test_build_observation_user_mapping_report(self):
+        user_model = get_user_model()
+
+        mapped = user_model.objects.create_user(
+            username='mapped-user',
+            email='mapped@example.com',
+            password='test',
+        )
+        mapped.legacy_user_info = {
+            'provider': 'symfony',
+            'symfony': {'id': 1},
+        }
+        mapped.save(update_fields=['legacy_user_info'])
+
+        fallback = user_model.objects.create_user(
+            username='fallback-user',
+            email='fallback@example.com',
+            password='test',
+        )
+
+        observations = [
+            {'determination_id': 10, 'legacy_user_id': 1},
+            {'determination_id': 11, 'legacy_user_id': 2},
+            {'determination_id': 12, 'legacy_user_id': 2},
+            {'determination_id': 13, 'legacy_user_id': 3},
+        ]
+        legacy_users_by_id = {
+            2: {'id': 2, 'username': 'fallback-user', 'email': 'fallback@example.com'},
+            3: {'id': 3, 'username': 'missing-user', 'email': 'missing@example.com'},
+        }
+
+        report = self.cmd._build_observation_user_mapping_report(
+            observations=observations,
+            legacy_users_by_id=legacy_users_by_id,
+        )
+
+        self.assertEqual(report['legacy_user_ids'], {1, 2, 3})
+        self.assertEqual(report['mapped_legacy_user_ids'], {1})
+        self.assertEqual(report['missing_legacy_user_ids'], {2, 3})
+        self.assertEqual(report['fallback_matches'], 1)
+        self.assertEqual(report['missing_without_match'], 1)
+
+        details_by_id = {entry['legacy_user_id']: entry for entry in report['missing_details']}
+        self.assertTrue(details_by_id[2]['fallback_match'])
+        self.assertEqual(details_by_id[2]['matched_local_user_pk'], fallback.pk)
+        self.assertEqual(details_by_id[2]['determination_ids'], [11, 12])
+        self.assertFalse(details_by_id[3]['fallback_match'])
+        self.assertIsNone(details_by_id[3]['matched_local_user_pk'])
+
+    def test_fetch_symfony_observations_prioritizes_image_rows_when_limit_is_set(self):
+        cursor = MagicMock()
+        cursor.description = [('determination_id',)]
+        cursor.fetchall.return_value = []
+
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.cursor.return_value.__enter__.return_value = cursor
+
+        with patch.object(self.cmd, '_connect_legacy_db', return_value=connection):
+            self.cmd._fetch_symfony_observations(
+                legacy_db_config={'host': 'legacy'},
+                limit=50,
+            )
+
+        sql, params = cursor.execute.call_args[0]
+        self.assertIn('ORDER BY CASE WHEN EXISTS (', sql)
+        self.assertIn('FROM be_determination_image di', sql)
+        self.assertIn('JOIN pd_file pf ON pf.id = di.image_id', sql)
+        self.assertIn('LIMIT %s', sql)
+        self.assertEqual(params[-1], 50)
+
+    def test_fetch_symfony_observations_keeps_default_order_without_limit(self):
+        cursor = MagicMock()
+        cursor.description = [('determination_id',)]
+        cursor.fetchall.return_value = []
+
+        connection = MagicMock()
+        connection.__enter__.return_value = connection
+        connection.cursor.return_value.__enter__.return_value = cursor
+
+        with patch.object(self.cmd, '_connect_legacy_db', return_value=connection):
+            self.cmd._fetch_symfony_observations(
+                legacy_db_config={'host': 'legacy'},
+                limit=None,
+            )
+
+        sql = cursor.execute.call_args[0][0]
+        self.assertIn('ORDER BY d.id ASC', sql)
+        self.assertNotIn('FROM be_determination_image di', sql)
 
 class TestCreateTestData(WithObservationForm, WithApp, WithUser, TestCase):
 
@@ -95,6 +653,76 @@ class TestImportSymfonyUsersConflictAnnotation(WithUser, TestCase):
             SUCCESS=lambda s: s,
             ERROR=lambda s: s,
         )
+
+    def test_profile_picture_http_failure_includes_status_and_url(self):
+        row = _make_pd_user_row()
+        row['profilepicture'] = 'profile.jpeg'
+        source_url = 'https://example.com/legacy/profile.jpeg'
+        user = MagicMock()
+        user.image.return_value = None
+
+        with patch.object(
+            self.cmd,
+            '_read_legacy_profile_picture',
+            side_effect=HTTPError(source_url, 404, 'Not Found', {}, None),
+        ):
+            status, failure = self.cmd._import_profile_picture(user, row, {})
+
+        self.assertEqual(status, 'failed')
+        self.assertEqual(failure[0], 'HTTP 404')
+        self.assertIn(source_url, failure[1])
+
+    def test_profile_picture_source_uses_configured_directory(self):
+        filename = 'profile.jpeg'
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.headers.get_content_type.return_value = 'image/jpeg'
+        response.read.return_value = b'image'
+
+        with patch(
+            'localcosmos_server.management.commands.import_symfony_users.urlopen',
+            return_value=response,
+        ) as urlopen_mock:
+            self.cmd._read_legacy_profile_picture(
+                filename,
+                {
+                    'legacy_image_base_url': (
+                        'https://balticexplorer.org/legacy-uploads/profilepictures/'
+                    ),
+                },
+            )
+
+        self.assertEqual(
+            urlopen_mock.call_args.args[0],
+            'https://balticexplorer.org/legacy-uploads/profilepictures/profile.jpeg',
+        )
+
+    def test_profile_picture_source_requires_base_url(self):
+        with self.assertRaises(CommandError):
+            self.cmd._read_legacy_profile_picture('profile.jpeg', {})
+
+    def test_profile_picture_failures_are_summarized_and_limited(self):
+        stats = {
+            'profile_pictures_created': 0,
+            'profile_pictures_skipped': 0,
+            'profile_pictures_failed': 0,
+            'profile_picture_failure_reasons': {},
+            'profile_picture_errors_logged': 0,
+        }
+        options = {'profile_picture_error_limit': 1}
+        result = ('failed', ('HTTP 404', 'HTTP 404 while reading profile.jpeg'))
+
+        self.cmd._record_profile_picture_result(
+            stats, {'id': 1}, result, options
+        )
+        self.cmd._record_profile_picture_result(
+            stats, {'id': 2}, result, options
+        )
+
+        self.assertEqual(stats['profile_pictures_failed'], 2)
+        self.assertEqual(stats['profile_picture_failure_reasons'], {'HTTP 404': 2})
+        self.assertEqual(stats['profile_picture_errors_logged'], 1)
+        self.assertEqual(self.cmd.stdout.write.call_count, 1)
 
     # ------------------------------------------------------------------
     # _annotate_conflict_on_existing_user unit tests
@@ -203,6 +831,9 @@ class TestImportSymfonyUsersConflictAnnotation(WithUser, TestCase):
                 'legacy_user': LEGACY_DB_CONFIG['user'],
                 'legacy_password': LEGACY_DB_CONFIG['password'],
                 'legacy_sslmode': None,
+                'legacy_image_base_url': (
+                    'https://balticexplorer.org/legacy-uploads/profilepictures/'
+                ),
             }
             call_command('import_symfony_users', stdout=out, stderr=StringIO(), **kwargs)
             return out.getvalue()
@@ -214,7 +845,7 @@ class TestImportSymfonyUsersConflictAnnotation(WithUser, TestCase):
             username='brandnewname',
             email=self.test_email,  # same email as self.existing_user
         )
-        self._run_handle([row], commit=True)
+        output = self._run_handle([row], commit=True)
 
         self.existing_user.refresh_from_db()
         info = self.existing_user.legacy_user_info
@@ -222,6 +853,8 @@ class TestImportSymfonyUsersConflictAnnotation(WithUser, TestCase):
         self.assertEqual(info['symfony']['id'], 77)
         self.assertEqual(len(info['symfony_import_conflicts']), 1)
         self.assertEqual(info['symfony_import_conflicts'][0]['match_reason'], 'email')
+        self.assertIn('Already existed: 1', output)
+        self.assertIn('Imported: 0', output)
 
     def test_conflict_dryrun_does_not_annotate_existing_user(self):
         """Dry-run mode: existing user must not be modified."""
@@ -254,11 +887,19 @@ class TestImportSymfonyUsersConflictAnnotation(WithUser, TestCase):
                 'legacy_user': LEGACY_DB_CONFIG['user'],
                 'legacy_password': LEGACY_DB_CONFIG['password'],
                 'legacy_sslmode': None,
+                'legacy_image_base_url': (
+                    'https://balticexplorer.org/legacy-uploads/profilepictures/'
+                ),
             }
             call_command('import_symfony_users', stdout=out, stderr=StringIO(), **kwargs)
+            output = out.getvalue()
 
         self.existing_user.refresh_from_db()
         self.assertEqual(self.existing_user.legacy_user_info, original_info)
+        self.assertIn('Import summary:', output)
+        self.assertIn('Would import: 0', output)
+        self.assertIn('Already existed: 1', output)
+        self.assertIn('Would not import: 1', output)
 
     def test_conflict_by_username_records_match_reason(self):
         """When conflict is on username, match_reason should be 'username'."""

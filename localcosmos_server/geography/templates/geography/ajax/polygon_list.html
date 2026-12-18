@@ -1,11 +1,11 @@
 {% load i18n el_pagination_tags localcosmos_tags %}
-{% paginate 10 category.polygons as polygons %}
+{% paginate 10 polygons_queryset as polygons %}
 <div>
     <div>
         {% for polygon in polygons %}
             <div id="ctype-{{ polygon|ctype_id }}-{{ polygon.id }}">
                 <div>
-                    {{ polygon }}
+                    {{ polygon.short_name }}
                 </div>
                 <div class="btn-group dropup">
                     <button type="button" class="btn btn-xs btn-outline-primary dropdown-toggle" data-bs-toggle="dropdown" aria-haspopup="true" aria-expanded="false">

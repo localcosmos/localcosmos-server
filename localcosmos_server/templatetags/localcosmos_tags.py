@@ -1,6 +1,7 @@
 from django.conf import settings
 from django import template
 register = template.Library()
+import os
 
 from django.contrib.contenttypes.models import ContentType
 from django.utils.translation import gettext as _
@@ -165,6 +166,70 @@ def get_app_locale(context, key):
 def get_app_vernacular(context, taxon):
     language = context['request'].LANGUAGE_CODE
     return context['request'].app.get_vernacular(taxon, language)
+
+
+def _get_object_classes_data(app):
+    features = app.get_features(app_state='published')
+    object_classes_feature = features.get('ObjectClasses') if features else None
+    if not object_classes_feature:
+        return None
+
+    app_root = app.get_installed_app_path('published')
+    if not app_root:
+        return None
+
+    path = object_classes_feature.get('path', '')
+    if not path:
+        return None
+
+    full_path = os.path.join(app_root, path.lstrip('/'))
+    if not os.path.isfile(full_path):
+        return None
+
+    with open(full_path, 'r') as f:
+        return json.load(f)
+
+
+def _localized_object_classes_name(context, scientific_name, group_key):
+    if not scientific_name:
+        return None
+
+    app = context['request'].app
+    language = context['request'].LANGUAGE_CODE
+
+    try:
+        object_classes_data = _get_object_classes_data(app)
+        if not object_classes_data:
+            return scientific_name
+
+        classes = ((object_classes_data.get(group_key) or {}).get('classes') or {})
+        info = classes.get(scientific_name) or {}
+        name = info.get('name')
+        if not name:
+            return scientific_name
+
+        localized = app.get_locale(name, language)
+        return localized or name
+    except Exception:
+        return scientific_name
+
+
+@register.simple_tag(takes_context=True)
+def get_localized_object_class_name(context, scientific_name):
+    return _localized_object_classes_name(
+        context=context,
+        scientific_name=scientific_name,
+        group_key='objectClasses',
+    )
+
+
+@register.simple_tag(takes_context=True)
+def get_localized_morphotype_name(context, scientific_name):
+    return _localized_object_classes_name(
+        context=context,
+        scientific_name=scientific_name,
+        group_key='morphotypes',
+    )
 
 
 @register.simple_tag

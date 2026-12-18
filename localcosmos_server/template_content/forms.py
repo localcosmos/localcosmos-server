@@ -459,7 +459,7 @@ class TemplateContentFormFieldManager:
 
         widget = forms.Select(widget_attrs)
 
-        queryset = LocalizedTemplateContent.objects.filter(template_content__app=self.app)#filter(published_version__isnull=False)
+        queryset = LocalizedTemplateContent.objects.filter(template_content__app=self.app).order_by('draft_title')#filter(published_version__isnull=False)
 
         initial = None
 

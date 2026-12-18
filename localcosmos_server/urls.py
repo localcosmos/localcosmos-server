@@ -27,6 +27,7 @@ urlpatterns = [
     path('api/', include('localcosmos_server.datasets.api.urls')),
     path('api/', include('localcosmos_server.template_content.api.urls')),
     path('api/', include('localcosmos_server.analytics.api.urls')),
+    path('api/', include('localcosmos_server.geography.api.urls')),
     path('api/', include('localcosmos_server.push_notifications.api.urls')),
 
     path('api/schema/', SpectacularAPIView.as_view(), name='schema'),

@@ -4839,11 +4839,11 @@ TAXA_MAP = {
         'vernacular_name_de': None,
     },
     'Carcinus maenas Panzer': {
-        'object_class': OBJECT_CLASS_CRUSTA,
+        'object_class': OBJECT_CLASS_CARAPAX,
         'new_taxon': 'Carcinus maenas',
         'state': None,
         'morphotype': None,
-        'object_class_de': 'Panzer',
+        'object_class_de': 'Rückenpanzer',
         'vernacular_name_de': None,
     },
     'Cardiidae Loch': {
@@ -5616,7 +5616,7 @@ TAXA_MAP = {
     },
     'Pontania collactanea': {
         'object_class': None,
-        'new_taxon': 'Euura collactanea',
+        'new_taxon': 'Euura / Pontania collactanea',
         'state': None,
         'morphotype': None,
         'object_class_de': None,
@@ -5720,7 +5720,7 @@ TAXA_MAP = {
     },
     'Stamm, Baum': {
         'object_class': None,
-        'new_taxon': 'Turcus arboris',
+        'new_taxon': 'Truncus arboris',
         'state': None,
         'morphotype': None,
         'object_class_de': None,
@@ -8808,6 +8808,30 @@ TAXA_MAP = {
         'state': None,
         'morphotype': None,
         'object_class_de': None,
+        'vernacular_name_de': None,
+    },
+    'Littorina saxatilis & rudis': {
+        'object_class': None,
+        'new_taxon': 'Littorina saxatilis / rudis',
+        'state': None,
+        'morphotype': None,
+        'object_class_de': None,
+        'vernacular_name_de': None,
+    },
+    'Raja microocellata (eggs)': {
+        'object_class': None,
+        'new_taxon': 'Raja microocellata',
+        'state': None,
+        'morphotype': MORPHOTYPE_OVI,
+        'object_class_de': None,
+        'vernacular_name_de': None,
+    },
+    'Charadriiformes (Alae)': {
+        'object_class': OBJECT_CLASS_ALA,
+        'new_taxon': 'Scolopacidae',
+        'state': None,
+        'morphotype': None,
+        'object_class_de': 'Flügel',
         'vernacular_name_de': None,
     }
 }

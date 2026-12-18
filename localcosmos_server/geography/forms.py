@@ -23,6 +23,7 @@ class PolygonForm(forms.Form):
     polygon = forms.CharField(widget=forms.HiddenInput)
     name = forms.CharField(max_length=255, required=False)
     code = forms.CharField(max_length=255, required=False)
+    parent_area_name = forms.CharField(max_length=255, required=False)
 
     def clean_polygon(self):
 

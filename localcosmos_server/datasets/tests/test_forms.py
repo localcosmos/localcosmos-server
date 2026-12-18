@@ -11,6 +11,8 @@ from localcosmos_server.utils import datetime_from_cron
 
 from localcosmos_server.tests.common import test_settings, DataCreator
 
+import copy
+
 @test_settings
 class TestDatasetValidationRoutineForm(WithApp, WithValidationRoutine, TestCase):
 
@@ -192,6 +194,50 @@ class TestObservationForm(WithObservationForm, WithApp, TestCase):
                 self.assertEqual(value, datetime_from_cron(reported_value))
             else:
                 self.assertEqual(value, reported_value)
-                    
 
-            
+    @test_settings
+    def test_taxon_extension_fields_use_embedded_choices(self):
+        observation_form_json = copy.deepcopy(self.observation_form_json)
+        expected_choices = {
+            'MorphotypeField': [
+                ['', '-------'],
+                ['morphotype_1', 'Morphotype 1'],
+            ],
+            'ObjectClassField': [
+                ['', '-------'],
+                ['object_class_1', 'Object class 1'],
+            ],
+        }
+
+        for form_field in observation_form_json['fields']:
+            if form_field['fieldClass'] in expected_choices:
+                scientific_name = expected_choices[form_field['fieldClass']][1][0]
+                label = expected_choices[form_field['fieldClass']][1][1]
+                form_field['definition']['choices'] = expected_choices[
+                    form_field['fieldClass']
+                ]
+                form_field['definition']['choiceSet'] = {
+                    'universalClasses': [scientific_name],
+                    'classes': {
+                        scientific_name: {
+                            'name': label,
+                            'description': None,
+                        },
+                    },
+                    'taxonMap': {},
+                }
+
+        observation_form = self.create_observation_form(observation_form_json)
+        dataset = self.create_dataset(observation_form)
+        form = ObservationForm(self.app, dataset)
+
+        for field_class, choices in expected_choices.items():
+            json_field = next(
+                field
+                for field in observation_form.definition['fields']
+                if field['fieldClass'] == field_class
+            )
+            self.assertEqual(
+                [list(choice) for choice in form.fields[json_field['uuid']].choices],
+                choices,
+            )

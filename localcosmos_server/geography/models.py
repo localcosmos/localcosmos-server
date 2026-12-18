@@ -23,8 +23,16 @@ class GeographyPolygon(models.Model):
     geometry = models.GeometryField(srid=3857)
     name = models.CharField(max_length=255, blank=True, null=True)
     code = models.CharField(max_length=255, blank=True, null=True)
+    parent_area_name = models.CharField(max_length=255, blank=True, null=True)
     
+    def short_name(self):
+        name = self.name or self.code or str(self.pk)
+        if self.parent_area_name:
+            name = f'{name} - {self.parent_area_name}'
+        return name
 
     def __str__(self):
         name = self.name or self.code or str(self.pk)
+        if self.parent_area_name:
+            name = f'{name} - {self.parent_area_name}'
         return f'{name} ({self.category.name})'

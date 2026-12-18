@@ -1,13 +1,39 @@
 <script>
     (function() {
+        let polygonSearchDebounceTimer = null;
+
+        function currentPolygonSearchValue() {
+            const input = document.getElementById('polygon-search-input');
+            if (!input) {
+                return '';
+            }
+            return (input.value || '').trim();
+        }
+
+        function categoryPolygonUrlWithSearch(baseUrl) {
+            const url = new URL(baseUrl, window.location.origin);
+            const searchValue = currentPolygonSearchValue();
+            if (searchValue) {
+                url.searchParams.set('polygon_search', searchValue);
+            }
+            else {
+                url.searchParams.delete('polygon_search');
+            }
+            return url.pathname + url.search;
+        }
+
         function loadCategoryPolygons() {
             $('.category-polygons').each(function() {
                 const container = $(this);
                 const url = container.data('url');
 
-                $.get(url, function(html) {
+                $.get(categoryPolygonUrlWithSearch(url), function(html) {
                     container.html(html);
-                    container.endlessPaginate();
+                    container.endlessPaginate({
+                        onCompleted: function() {
+                            ajaxify(container);
+                        }
+                    });
                     ajaxify(container);
                 });
             });
@@ -32,6 +58,22 @@
                 });
         }
 
+        function bindPolygonSearch() {
+            const input = document.getElementById('polygon-search-input');
+            if (!input || input.dataset.bound === '1') {
+                return;
+            }
+
+            input.dataset.bound = '1';
+            input.addEventListener('input', function() {
+                clearTimeout(polygonSearchDebounceTimer);
+                polygonSearchDebounceTimer = setTimeout(function() {
+                    loadCategoryPolygons();
+                }, 250);
+            });
+        }
+
+        bindPolygonSearch();
         loadPolygonCategories();
     })();
 </script>

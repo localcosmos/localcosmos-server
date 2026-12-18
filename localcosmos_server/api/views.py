@@ -55,6 +55,24 @@ from drf_spectacular.utils import extend_schema, inline_serializer, extend_schem
 from .examples import get_taxon_profile_example
 
 
+TAXON_PROFILE_PAGINATION_PARAMETERS = [
+    OpenApiParameter(
+        name='page',
+        type=int,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        description='Page number (starts at 1)'
+    ),
+    OpenApiParameter(
+        name='page_size',
+        type=int,
+        location=OpenApiParameter.QUERY,
+        required=False,
+        description='Number of items per page (default 20, max 50)'
+    ),
+]
+
+
 # Signal receiver: send 6-digit reset token via email
 from django.dispatch import receiver
 from django_rest_passwordreset.signals import reset_password_token_created
@@ -582,6 +600,13 @@ class AppAPIViewMixin:
 
 
 class TaxonProfilesAPIViewMixin(AppAPIViewMixin):
+    DEFAULT_PAGE_SIZE = 20
+
+    def _normalize_taxon_profile_name(self, value):
+        if not isinstance(value, str):
+            return None
+        normalized_value = value.strip().casefold()
+        return normalized_value or None
     
     def get_id_to_taxon_map(self):
         
@@ -632,25 +657,86 @@ class TaxonProfilesAPIViewMixin(AppAPIViewMixin):
         
         return taxon_profile
 
+    def taxon_profile_matches_name(self, taxon_profile, normalized_name):
+
+        candidates = [
+            taxon_profile.get('taxonLatname'),
+            taxon_profile.get('taxon_latname'),
+            taxon_profile.get('vernacular_name'),
+            taxon_profile.get('vernacularName'),
+        ]
+
+        vernacular = taxon_profile.get('vernacular')
+        if isinstance(vernacular, dict):
+            candidates.extend(vernacular.values())
+
+        all_vernacular_names = taxon_profile.get('allVernacularNames')
+        if isinstance(all_vernacular_names, dict):
+            for names in all_vernacular_names.values():
+                if isinstance(names, list):
+                    candidates.extend(names)
+                elif isinstance(names, str):
+                    candidates.append(names)
+
+        for candidate in candidates:
+            if self._normalize_taxon_profile_name(candidate) == normalized_name:
+                return True
+
+        return False
+
+    def get_taxon_profiles_by_name(self, name):
+
+        normalized_name = self._normalize_taxon_profile_name(name)
+        if normalized_name is None:
+            return []
+
+        id_to_taxon_map = self.get_id_to_taxon_map()
+
+        matched_taxon_profiles = []
+        for taxon_profile_id in sorted(id_to_taxon_map):
+            taxon_profile = self.get_app_taxon_profile_from_id(taxon_profile_id)
+            if taxon_profile and self.taxon_profile_matches_name(taxon_profile, normalized_name):
+                matched_taxon_profiles.append(taxon_profile)
+
+        return matched_taxon_profiles
+
+    def get_paginated_taxon_profiles_response_data(self, request):
+        id_to_taxon_map = self.get_id_to_taxon_map()
+        sorted_taxon_profile_ids = sorted(id_to_taxon_map)
+
+        try:
+            page_size = int(request.GET.get('page_size', self.DEFAULT_PAGE_SIZE))
+        except ValueError:
+            page_size = self.DEFAULT_PAGE_SIZE
+
+        try:
+            page = int(request.GET.get('page', 1))
+        except ValueError:
+            page = 1
+        page = max(page, 1)
+
+        start_index = (page - 1) * page_size
+        end_index = start_index + page_size
+        paged_taxon_profile_ids = sorted_taxon_profile_ids[start_index:end_index]
+
+        taxon_profiles = []
+        for taxon_profile_id in paged_taxon_profile_ids:
+            taxon_profile = self.get_app_taxon_profile_from_id(taxon_profile_id)
+            if taxon_profile is not None:
+                serializer = self.serializer_class(taxon_profile, app=self.app)
+                taxon_profiles.append(serializer.data)
+
+        return {
+            'count': len(taxon_profiles),
+            'page': page,
+            'page_size': page_size,
+            'results': taxon_profiles,
+        }
+
 
 @extend_schema_view(
     get=extend_schema(
-        parameters=[
-            OpenApiParameter(
-                name='page',
-                type=int,
-                location=OpenApiParameter.QUERY,
-                required=False,
-                description='Page number (starts at 1)'
-            ),
-            OpenApiParameter(
-                name='page_size',
-                type=int,
-                location=OpenApiParameter.QUERY,
-                required=False,
-                description='Number of items per page (default 20, max 50)'
-            ),
-        ],
+        parameters=TAXON_PROFILE_PAGINATION_PARAMETERS,
         responses=inline_serializer(
             name='PaginatedTaxonProfileList',
             fields={
@@ -677,48 +763,9 @@ class TaxonProfilesAPIViewMixin(AppAPIViewMixin):
 class TaxonProfileList(TaxonProfilesAPIViewMixin, APIView):
     permission_classes = (AppMustExist,)
     serializer_class = TaxonProfileSerializer
-    
-    DEFAULT_PAGE_SIZE = 20
 
     def get(self, request, *args, **kwargs):
-        
-        id_to_taxon_map = self.get_id_to_taxon_map()
-        
-        # sort the dictionary by key
-        sorted_taxa = sorted(id_to_taxon_map.items(), key=lambda item: item[0])
-        
-        sorted_taxon_profile_ids = [t[0] for t in sorted_taxa]
-        
-        # Pagination logic
-        try:
-            page_size = int(request.GET.get('page_size', self.DEFAULT_PAGE_SIZE))
-        except ValueError:
-            page_size = self.DEFAULT_PAGE_SIZE
-
-        try:
-            page = int(request.GET.get('page', 1))
-        except ValueError:
-            page = 1
-        page = max(page, 1)
-        
-        # get the id batch according to the page
-        start_index = (page - 1) * page_size
-        end_index = start_index + page_size
-        paged_taxon_profile_ids = sorted_taxon_profile_ids[start_index:end_index]
-        
-        taxon_profiles = []
-        for taxon_profile_id in paged_taxon_profile_ids:
-            taxon_profile = self.get_app_taxon_profile_from_id(taxon_profile_id)
-            if taxon_profile is not None:
-                serializer = self.serializer_class(taxon_profile, app=self.app)
-                taxon_profiles.append(serializer.data)
-
-        response_data = {
-            'count': len(taxon_profiles),
-            'page': page,
-            'page_size': page_size,
-            'results': taxon_profiles,
-        }
+        response_data = self.get_paginated_taxon_profiles_response_data(request)
         return Response(response_data, status=status.HTTP_200_OK)
 
 
@@ -749,21 +796,77 @@ class TaxonProfileDetail(TaxonProfilesAPIViewMixin, APIView):
 
 @extend_schema_view(
     get=extend_schema(
-        responses = TaxonProfileMinimalSerializer(many=True),
+        parameters=[
+            OpenApiParameter(
+                name='name',
+                type=str,
+                location=OpenApiParameter.QUERY,
+                required=True,
+                description='Searches by taxon_latname or vernacular_name'
+            )
+        ],
+        responses = TaxonProfileSerializer,
+        examples = [
+            OpenApiExample(
+                'Taxon Profile',
+                description='A Taxon Profile',
+                value=get_taxon_profile_example(),
+            )
+        ]
+    )
+)
+class TaxonProfileByNameDetail(TaxonProfilesAPIViewMixin, APIView):
+    permission_classes = (AppMustExist,)
+    serializer_class = TaxonProfileSerializer
+
+    def get(self, request, *args, **kwargs):
+        name = request.query_params.get('name')
+        if not name:
+            return Response({'detail': 'Query parameter "name" is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+        matching_profiles = self.get_taxon_profiles_by_name(name)
+
+        if len(matching_profiles) == 0:
+            return Response({'detail': 'Taxon profile not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+        if len(matching_profiles) > 1:
+            return Response({'detail': 'Multiple taxon profiles found for this name.'}, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = self.serializer_class(matching_profiles[0], app=self.app)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+    
+
+@extend_schema_view(
+    get=extend_schema(
+        parameters=TAXON_PROFILE_PAGINATION_PARAMETERS,
+        responses=inline_serializer(
+            name='PaginatedAllTaxonProfiles',
+            fields={
+                'count': serializers.IntegerField(),
+                'page': serializers.IntegerField(),
+                'page_size': serializers.IntegerField(),
+                'results': TaxonProfileMinimalSerializer(many=True),
+            }
+        ),
         examples = [
             OpenApiExample(
                 'All Taxon Profiles',
-                description='A list of all Taxon Profiles',
-                value=[
-                    {
-                        'taxonProfileId': 1,
-                        'taxonLatname': 'Abies alba',
-                        'taxonAuthor': 'Mill.',
-                        'vernacular': {
-                            'de': 'Weisstanne'
+                description='A paginated list of all Taxon Profiles',
+                value={
+                    'count': 1,
+                    'page': 1,
+                    'page_size': 20,
+                    'results': [
+                        {
+                            'taxonProfileId': 1,
+                            'taxonLatname': 'Abies alba',
+                            'taxonAuthor': 'Mill.',
+                            'vernacular': {
+                                'de': 'Weisstanne'
+                            }
                         }
-                    }
-                ]
+                    ]
+                }
             )
         ]
     )
@@ -774,23 +877,7 @@ class AllTaxonProfiles(TaxonProfilesAPIViewMixin, APIView):
     serializer_class = TaxonProfileMinimalSerializer
     
     def get(self, request, *args, **kwargs):
-        
-        id_to_taxon_map = self.get_id_to_taxon_map()
-        
-        # sort the dictionary by key
-        sorted_taxa = sorted(id_to_taxon_map.items(), key=lambda item: item[0])
-        
-        sorted_taxon_profile_ids = [t[0] for t in sorted_taxa]
-        
-        taxon_profiles = []
-        for taxon_profile_id in sorted_taxon_profile_ids:
-            taxon_profile = self.get_app_taxon_profile_from_id(taxon_profile_id)
-            if taxon_profile is not None:
-                serializer = self.serializer_class(taxon_profile, app=self.app)
-                taxon_profiles.append(serializer.data)
-
-        response_data = taxon_profiles
-        
+        response_data = self.get_paginated_taxon_profiles_response_data(request)
         return Response(response_data, status=status.HTTP_200_OK)
 
 

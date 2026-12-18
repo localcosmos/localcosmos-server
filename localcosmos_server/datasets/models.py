@@ -109,6 +109,7 @@ class Dataset(ModelWithTaxon):
     # for quicker queries, some fields have their own (redundant) db columns below
     data = models.JSONField()
     
+    legacy_data = models.JSONField(null=True)
 
     meta_data = models.ForeignKey(MetaData, null=True, on_delete=models.PROTECT)
 
@@ -122,6 +123,10 @@ class Dataset(ModelWithTaxon):
 
     # temporal reference, if it is a timestamp
     timestamp = models.DateTimeField(null=True)
+
+    # taxon extension reference fields
+    morphotype = models.CharField(max_length=255, null=True, blank=True)
+    object_class = models.CharField(max_length=255, null=True, blank=True)
 
     # if the observing entity has got an account it is linked here
     user = models.ForeignKey(User, on_delete=models.SET_NULL, to_field='uuid', null=True, blank=True)
@@ -309,6 +314,15 @@ class Dataset(ModelWithTaxon):
 
             if reported_value['cron']['type'] == 'timestamp' and reported_value['cron']['format'] == 'unixtime':
                 self.timestamp = datetime_from_cron(reported_value)
+
+        # update taxon extension reference fields (morphotype / object class)
+        morphotype_field_uuid = self.observation_form.definition.get('morphotypeField')
+        if morphotype_field_uuid and morphotype_field_uuid in self.data:
+            self.morphotype = self.data[morphotype_field_uuid] or None
+
+        object_class_field_uuid = self.observation_form.definition.get('objectClassField')
+        if object_class_field_uuid and object_class_field_uuid in self.data:
+            self.object_class = self.data[object_class_field_uuid] or None
 
 
     def nearby(self):

@@ -20,15 +20,19 @@
 import os
 import json
 import re
+from urllib.parse import urljoin
+from urllib.request import urlopen, Request
+from urllib.error import URLError, HTTPError
 
 from collections import defaultdict
 from datetime import datetime, time, timezone as dt_timezone
 
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
+from django.core.files.base import ContentFile
 
 from localcosmos_server.models import LocalcosmosUser, App
-from localcosmos_server.datasets.models import Dataset, ObservationForm
+from localcosmos_server.datasets.models import Dataset, DatasetImages, ObservationForm
 
 from localcosmos_server.achievements.models import UserPoints
 
@@ -78,24 +82,6 @@ def _extract_last_token(value):
 
 def _build_legacy_morphotype_aliases():
     aliases = {name.casefold(): name for name in MORPHOTYPE_NAMES.keys()}
-    aliases.update({
-        'seeball': 'pila marina',
-        'seaball': 'pila marina',
-        'polyp': 'polypus',
-        'eggs': 'ova',
-        'ovi': 'ova',
-        'ovum': 'ovum',
-        'male': 'masculi',
-        'female': 'feminae',
-        'young': 'iuvenilis',
-        'juv': 'iuvenilis',
-        'juvenile': 'iuvenilis',
-        'larva': 'larva',
-        'caterpillar': 'eruca',
-        'closed': 'clausa',
-        'dried': 'sicca',
-        'monstrosity': 'monstrum',
-    })
 
     for legacy_name, taxa_map_entry in TAXA_MAP.items():
         morphotype = taxa_map_entry.get('morphotype')
@@ -129,7 +115,10 @@ class Command(BaseCommand):
             '--limit',
             type=int,
             default=None,
-            help='Maximum number of legacy observation rows to process.',
+            help=(
+                'Maximum number of legacy observation rows to process. '
+                'When set, rows with linked legacy images are prioritized.'
+            ),
         )
         parser.add_argument(
             '--only-legacy-user-id',
@@ -153,6 +142,23 @@ class Command(BaseCommand):
             help=(
                 'Check taxonomic validity only. For every distinct sciencename in the legacy DB, '
                 'verify that a taxon (and, where applicable, object class) can be resolved. '
+                'Does not import anything.'
+            ),
+        )
+        parser.add_argument(
+            '--check-observation-form',
+            action='store_true',
+            help=(
+                'Test whether the selected legacy observations can be covered by the target '
+                'observation form. Does not import anything.'
+            ),
+        )
+        parser.add_argument(
+            '--check-observation-users',
+            action='store_true',
+            help=(
+                'Check whether legacy observation users are mapped via '
+                'legacy_user_info.symfony.id and report username/email fallback matches. '
                 'Does not import anything.'
             ),
         )
@@ -197,16 +203,140 @@ class Command(BaseCommand):
             default=os.environ.get('LEGACY_DB_SSLMODE'),
             help='Optional PostgreSQL sslmode for legacy DB connection.',
         )
+        parser.add_argument(
+            '--legacy-image-root',
+            default=os.environ.get('LEGACY_IMAGE_ROOT'),
+            help='Local filesystem root containing legacy image files.',
+        )
+        parser.add_argument(
+            '--legacy-image-base-url',
+            default=os.environ.get('LEGACY_IMAGE_BASE_URL'),
+            help='Base URL from which legacy image paths can be downloaded.',
+        )
+        parser.add_argument(
+            '--swap-point-coordinates',
+            action='store_true',
+            help=(
+                'Compatibility flag. Legacy BeachExplorer point coordinates are swapped '
+                'from [lat, lon] to [lon, lat] by default.'
+            ),
+        )
+        parser.add_argument(
+            '--count-image-sizes',
+            action='store_true',
+            help=(
+                'Only inspect legacy observation image files and accumulate their sizes. '
+                'Does not run the importer or make database changes.'
+            ),
+        )
+        parser.add_argument(
+            '--import-missing-images',
+            action='store_true',
+            help=(
+                'Import missing dataset images for already imported legacy observations. '
+                'Requires --commit and an image source (--legacy-image-root or --legacy-image-base-url).'
+            ),
+        )
 
     def handle(self, *args, **options):
         if options['commit'] and options['dry_run']:
             raise CommandError('Use either --commit or --dry-run, not both.')
+        if options['limit'] is not None and options['limit'] < 0:
+            raise CommandError('--limit must be zero or a positive integer.')
+        check_modes = [
+            name for name, enabled in (
+                ('--check-taxa', options['check_taxa']),
+                ('--check-observation-form', options['check_observation_form']),
+                ('--check-observation-users', options['check_observation_users']),
+                ('--count-image-sizes', options['count_image_sizes']),
+                ('--import-missing-images', options['import_missing_images']),
+            )
+            if enabled
+        ]
+        if len(check_modes) > 1:
+            raise CommandError(
+                'Use only one check mode: ' + ', '.join(check_modes)
+            )
+        if options['count_image_sizes']:
+            conflicting = [
+                name for name, enabled in (
+                    ('--commit', options['commit']),
+                    ('--dry-run', options['dry_run']),
+                    ('--check-taxa', options['check_taxa']),
+                )
+                if enabled
+            ]
+            if conflicting:
+                raise CommandError(
+                    '--count-image-sizes cannot be combined with ' + ', '.join(conflicting) + '.'
+                )
+        if options['check_observation_users']:
+            conflicting = [
+                name for name, enabled in (
+                    ('--commit', options['commit']),
+                    ('--dry-run', options['dry_run']),
+                )
+                if enabled
+            ]
+            if conflicting:
+                raise CommandError(
+                    '--check-observation-users cannot be combined with ' + ', '.join(conflicting) + '.'
+                )
 
         commit = options['commit'] and not options['dry_run']
+        # The legacy database stores its Point X/Y in reversed order. Normalize it
+        # by default; the existing flag is kept for backward-compatible commands.
+        self._swap_point_coordinates = True
+        if options['import_missing_images'] and not commit:
+            raise CommandError('--import-missing-images requires --commit.')
+        if options['import_missing_images'] and not (
+            options.get('legacy_image_root') or options.get('legacy_image_base_url')
+        ):
+            raise CommandError(
+                '--import-missing-images requires --legacy-image-root or --legacy-image-base-url.'
+            )
         self._species_lookup_stub_warned = False
 
         legacy_db_config = self._get_legacy_db_config(options)
+        if options['count_image_sizes']:
+            self._run_count_image_sizes(
+                legacy_db_config=legacy_db_config,
+                limit=options['limit'],
+                only_legacy_user_id=options['only_legacy_user_id'],
+                image_root=options.get('legacy_image_root'),
+                image_base_url=options.get('legacy_image_base_url'),
+            )
+            return
+        if options['check_observation_users']:
+            self._run_check_observation_users(
+                legacy_db_config=legacy_db_config,
+                limit=options['limit'],
+                only_legacy_user_id=options['only_legacy_user_id'],
+            )
+            return
+
         app = self._get_target_app(options['app_name'])
+        self._legacy_image_root = options.get('legacy_image_root')
+        self._legacy_image_base_url = options.get('legacy_image_base_url')
+
+        if options['import_missing_images']:
+            observation_form = self._get_observation_form(
+                options['observation_form_name'],
+                app=app,
+                persist=commit,
+            )
+            observation_field_map = self._build_observation_form_field_map(observation_form)
+            self._run_import_missing_images(
+                legacy_db_config=legacy_db_config,
+                app=app,
+                observation_field_map=observation_field_map,
+                limit=options['limit'],
+                only_legacy_user_id=options['only_legacy_user_id'],
+                image_root=options.get('legacy_image_root'),
+                image_base_url=options.get('legacy_image_base_url'),
+            )
+            return
+
         meta_app = MetaApp.objects.filter(app=app).first()
         if not meta_app:
             raise CommandError(
@@ -232,8 +362,33 @@ class Command(BaseCommand):
             )
             return
 
-        observation_form = self._get_observation_form(options['observation_form_name'])
+        observation_form = self._get_observation_form(
+            options['observation_form_name'],
+            app=app,
+            persist=commit,
+        )
         observation_field_map = self._build_observation_form_field_map(observation_form)
+        if options['check_observation_form']:
+            self.stdout.write(f'Target app: {app.name} (uid={app.uid})')
+            self.stdout.write(
+                f"Observation form: {observation_form.definition.get('name')} "
+                f"(uuid={observation_form.uuid}, version={observation_form.version})"
+            )
+            source_path = getattr(observation_form, 'app_file_source', None)
+            if source_path:
+                self.stdout.write(f'Observation form loaded from app file: {source_path}')
+            self._run_check_observation_form(
+                legacy_db_config=legacy_db_config,
+                app=app,
+                observation_form=observation_form,
+                observation_field_map=observation_field_map,
+                object_classes_feature=object_classes_feature,
+                limit=options['limit'],
+                only_legacy_user_id=options['only_legacy_user_id'],
+                image_root=options.get('legacy_image_root'),
+                image_base_url=options.get('legacy_image_base_url'),
+            )
+            return
 
         self.stdout.write(
             f"Using legacy DB source {legacy_db_config['host']}:{legacy_db_config['port']}/{legacy_db_config['dbname']}"
@@ -246,6 +401,9 @@ class Command(BaseCommand):
             f"Observation form: {observation_form.definition.get('name')} "
             f"(uuid={observation_form.uuid}, version={observation_form.version})"
         )
+        source_path = getattr(observation_form, 'app_file_source', None)
+        if source_path:
+            self.stdout.write(f'Observation form loaded from app file: {source_path}')
 
         observations = self._fetch_symfony_observations(
             legacy_db_config=legacy_db_config,
@@ -258,6 +416,12 @@ class Command(BaseCommand):
             legacy_db_config=legacy_db_config,
             determination_ids=legacy_determination_ids,
         )
+        images_by_determination = self._fetch_symfony_determination_images(
+            legacy_db_config=legacy_db_config,
+            determination_ids=legacy_determination_ids,
+            image_root=options.get('legacy_image_root'),
+            image_base_url=options.get('legacy_image_base_url'),
+        )
 
         self.stdout.write(
             f'Legacy observation rows found: {len(observations)} '
@@ -269,7 +433,13 @@ class Command(BaseCommand):
             'datasets_created': 0,
             'datasets_existing': 0,
             'points_created': 0,
-            'skipped_missing_user': 0,
+            'observations_with_legacy_images': 0,
+            'observations_with_images': 0,
+            'datasets_with_legacy_images': 0,
+            'datasets_with_images': 0,
+            'images_created': 0,
+            'images_existing': 0,
+            'missing_user_mappings': 0,
             'skipped_missing_observation': 0,
             'errors': 0,
         }
@@ -287,6 +457,16 @@ class Command(BaseCommand):
         for legacy_observation in observations:
             stats['processed'] += 1
             legacy_determination_id = legacy_observation['determination_id']
+            legacy_images = images_by_determination.get(legacy_determination_id, [])
+            if self._has_legacy_image_links(legacy_images):
+                stats['observations_with_legacy_images'] += 1
+            found_legacy_images = [
+                legacy_image
+                for legacy_image in legacy_images
+                if legacy_image.get('found')
+            ]
+            if found_legacy_images:
+                stats['observations_with_images'] += 1
 
             try:
                 local_user = self._find_local_user_from_legacy_user_id(
@@ -294,15 +474,16 @@ class Command(BaseCommand):
                 )
 
                 if local_user is None:
-                    stats['skipped_missing_user'] += 1
+                    stats['missing_user_mappings'] += 1
+                    legacy_user_info = self._format_legacy_user_reference(legacy_observation)
+                    missing_user_reason = self._missing_user_reason_message(legacy_observation)
                     self.stdout.write(
                         self.style.WARNING(
-                            f'Skipping be_determination id={legacy_determination_id}: '
-                            'no LocalcosmosUser mapped via legacy_user_info.symfony.id. '
-                            'Run import_symfony_users.py first.'
+                            f'Proceeding without mapped user for be_determination id={legacy_determination_id}: '
+                            f'{legacy_user_info}; {missing_user_reason}. '
+                            'Importing dataset anonymously with fallback client_id.'
                         )
                     )
-                    continue
 
                 legacy_species_payload = {
                     'legacy_species_id': legacy_observation.get('legacy_species_id'),
@@ -331,6 +512,10 @@ class Command(BaseCommand):
                     object_classes_feature=object_classes_feature,
                     morphotype_stats=morphotype_stats,
                 )
+                dataset_legacy_data = self._build_dataset_legacy_data(
+                    legacy_observation=legacy_observation,
+                    taxon_payload=taxon_payload,
+                )
 
                 if not dataset_data:
                     stats['skipped_missing_observation'] += 1
@@ -346,6 +531,7 @@ class Command(BaseCommand):
                     observation_form=observation_form,
                     user=local_user,
                     dataset_data=dataset_data,
+                    dataset_legacy_data=dataset_legacy_data,
                     legacy_observation=legacy_observation,
                     commit=commit,
                 )
@@ -355,8 +541,35 @@ class Command(BaseCommand):
                 else:
                     stats['datasets_existing'] += 1
 
+                if self._has_legacy_image_links(legacy_images):
+                    stats['datasets_with_legacy_images'] += 1
+                if found_legacy_images:
+                    stats['datasets_with_images'] += 1
+
                 if dataset is None:
                     continue
+
+                if commit and images_by_determination is not None:
+                    image_field_uuid = self._find_observation_field_uuid(
+                        observation_field_map,
+                        labels=['Fotos', 'Foto', 'Photos', 'Photo', 'Images', 'Image', 'Bilder'],
+                    )
+                    if found_legacy_images and image_field_uuid:
+                        existing_image_count = DatasetImages.objects.filter(
+                            dataset=dataset,
+                            field_uuid=image_field_uuid,
+                        ).count()
+                        for index, legacy_image in enumerate(found_legacy_images):
+                            if index < existing_image_count:
+                                stats['images_existing'] += 1
+                                continue
+                            imported = self._import_legacy_image(
+                                dataset=dataset,
+                                field_uuid=image_field_uuid,
+                                legacy_image=legacy_image,
+                            )
+                            if imported:
+                                stats['images_created'] += 1
 
                 created_points = self._create_user_points_for_observation(
                     app=app,
@@ -445,7 +658,365 @@ class Command(BaseCommand):
             f'Could not find App with name/uid "{app_name}".'
         )
 
-    def _get_observation_form(self, form_name):
+    def _format_bytes(self, byte_count):
+        units = ('B', 'KB', 'MB', 'GB', 'TB')
+        value = float(byte_count)
+        for unit in units:
+            if value < 1024 or unit == units[-1]:
+                if unit == 'B':
+                    return f'{int(value)} {unit}'
+                return f'{value:.2f} {unit}'
+            value /= 1024
+
+    def _format_legacy_user_reference(self, legacy_observation):
+        legacy_user_id = legacy_observation.get('legacy_user_id')
+        legacy_username = (legacy_observation.get('legacy_username') or '').strip()
+        legacy_full_name = ' '.join(
+            part.strip()
+            for part in (
+                legacy_observation.get('legacy_firstname') or '',
+                legacy_observation.get('legacy_lastname') or '',
+            )
+            if part and str(part).strip()
+        )
+
+        details = []
+        if legacy_username:
+            details.append(f'username={legacy_username}')
+        if legacy_full_name:
+            details.append(f'name={legacy_full_name}')
+        detail_text = ', '.join(details) if details else 'no legacy username/name'
+        return f'legacy_user_id={legacy_user_id}; {detail_text}'
+
+    def _missing_user_reason_message(self, legacy_observation):
+        legacy_user_id = legacy_observation.get('legacy_user_id')
+        if legacy_user_id is None:
+            return 'legacy observation has no user_id'
+        return 'no LocalcosmosUser mapped via legacy_user_info.symfony.id'
+
+    def _build_legacy_client_id(self, legacy_observation):
+        legacy_user_id = legacy_observation.get('legacy_user_id')
+        if legacy_user_id is not None:
+            return f'legacy-symfony-user-{legacy_user_id}'
+
+        legacy_deletedby = (legacy_observation.get('legacy_deletedby') or '').strip()
+        if legacy_deletedby:
+            safe_deletedby = re.sub(r'[^a-z0-9._-]+', '-', legacy_deletedby.casefold()).strip('-')
+            if safe_deletedby:
+                return f'legacy-deleted-user-{safe_deletedby}'
+
+        return f'legacy-determination-{legacy_observation.get("determination_id")}'
+
+    def _run_count_image_sizes(
+        self,
+        legacy_db_config,
+        limit=None,
+        only_legacy_user_id=None,
+        image_root=None,
+        image_base_url=None,
+    ):
+        self._count_image_sizes_progress = {
+            'checked': 0,
+            'found': 0,
+            'not_found': 0,
+            'known_bytes': 0,
+        }
+        observations = self._fetch_symfony_observations(
+            legacy_db_config=legacy_db_config,
+            limit=limit,
+            only_legacy_user_id=only_legacy_user_id,
+        )
+        determination_ids = [row['determination_id'] for row in observations]
+        images_by_determination = self._fetch_symfony_determination_images(
+            legacy_db_config=legacy_db_config,
+            determination_ids=determination_ids,
+            image_root=image_root,
+            image_base_url=image_base_url,
+        )
+
+        image_count = 0
+        found_count = 0
+        not_found_count = 0
+        known_bytes = 0
+        unknown_sizes = 0
+        for legacy_images in images_by_determination.values():
+            for legacy_image in legacy_images:
+                image_count += 1
+                if legacy_image.get('found'):
+                    found_count += 1
+                else:
+                    not_found_count += 1
+                size = legacy_image.get('size')
+                if not legacy_image.get('found'):
+                    continue
+                if size is None:
+                    unknown_sizes += 1
+                else:
+                    known_bytes += int(size)
+
+        self.stdout.write(
+            f'Legacy observation rows inspected: {len(observations)}'
+        )
+        observations_with_images = sum(
+            1
+            for legacy_images in images_by_determination.values()
+            if any(legacy_image.get('found') for legacy_image in legacy_images)
+        )
+        self.stdout.write(f'Observations with images: {observations_with_images}')
+        self.stdout.write(f'Image records: {image_count}')
+        self.stdout.write(f'Images found: {found_count}')
+        self.stdout.write(f'Images not found: {not_found_count}')
+        self.stdout.write(f'Known size of found images: {known_bytes} bytes ({self._format_bytes(known_bytes)})')
+        self.stdout.write(f'Found images with unknown size: {unknown_sizes}')
+        self._count_image_sizes_progress = None
+
+    def _run_check_observation_users(
+        self,
+        legacy_db_config,
+        limit=None,
+        only_legacy_user_id=None,
+    ):
+        observations = self._fetch_symfony_observations(
+            legacy_db_config=legacy_db_config,
+            limit=limit,
+            only_legacy_user_id=only_legacy_user_id,
+        )
+
+        legacy_user_ids = {
+            row.get('legacy_user_id')
+            for row in observations
+            if row.get('legacy_user_id') is not None
+        }
+        legacy_users_by_id = self._fetch_symfony_users_by_ids(
+            legacy_db_config=legacy_db_config,
+            legacy_user_ids=legacy_user_ids,
+        )
+        report = self._build_observation_user_mapping_report(
+            observations=observations,
+            legacy_users_by_id=legacy_users_by_id,
+        )
+
+        self.stdout.write(f'Legacy observation rows inspected: {len(observations)}')
+        self.stdout.write(f'Unique legacy user ids in observations: {len(report["legacy_user_ids"])}')
+        self.stdout.write(f'Mapped by legacy_user_info.symfony.id: {len(report["mapped_legacy_user_ids"])}')
+        self.stdout.write(f'Missing symfony.id mapping: {len(report["missing_legacy_user_ids"])}')
+        self.stdout.write(f'Missing but matched by username/email: {report["fallback_matches"]}')
+        self.stdout.write(f'Missing without username/email match: {report["missing_without_match"]}')
+
+        if not report['missing_details']:
+            return
+
+        self.stdout.write('')
+        self.stdout.write(self.style.WARNING('Missing user mapping details:'))
+        for detail in report['missing_details']:
+            determination_ids = detail['determination_ids']
+            preview = ', '.join(str(pk) for pk in determination_ids[:20])
+            if len(determination_ids) > 20:
+                preview += ', ...'
+            self.stdout.write(
+                '  - '
+                f"legacy_user_id={detail['legacy_user_id']}, "
+                f"legacy_username={detail['legacy_username'] or 'NULL'}, "
+                f"legacy_email={detail['legacy_email'] or 'NULL'}, "
+                f"fallback_match={detail['fallback_match']}, "
+                f"matched_local_user_pk={detail['matched_local_user_pk']}, "
+                f"determination_ids=[{preview}]"
+            )
+
+    def _build_observation_user_mapping_report(self, observations, legacy_users_by_id):
+        mapped_legacy_user_ids = set()
+        missing_legacy_user_ids = set()
+        determination_ids_by_legacy_user = defaultdict(list)
+        mapping_status_by_legacy_user = {}
+
+        for row in observations:
+            legacy_user_id = row.get('legacy_user_id')
+            if legacy_user_id is None:
+                continue
+            determination_ids_by_legacy_user[legacy_user_id].append(row['determination_id'])
+            is_mapped = mapping_status_by_legacy_user.get(legacy_user_id)
+            if is_mapped is None:
+                is_mapped = self._find_local_user_from_legacy_user_id(legacy_user_id) is not None
+                mapping_status_by_legacy_user[legacy_user_id] = is_mapped
+            if is_mapped:
+                mapped_legacy_user_ids.add(legacy_user_id)
+            else:
+                missing_legacy_user_ids.add(legacy_user_id)
+
+        missing_details = []
+        fallback_matches = 0
+        missing_without_match = 0
+
+        for legacy_user_id in sorted(missing_legacy_user_ids):
+            legacy_user = legacy_users_by_id.get(legacy_user_id) or {}
+            legacy_username = (legacy_user.get('username') or '').strip()
+            legacy_email = (legacy_user.get('email') or '').strip()
+
+            matched_local_user = None
+            if legacy_username:
+                matched_local_user = LocalcosmosUser.objects.filter(username=legacy_username).first()
+            if matched_local_user is None and legacy_email:
+                matched_local_user = LocalcosmosUser.objects.filter(email=legacy_email).first()
+
+            fallback_match = matched_local_user is not None
+            if fallback_match:
+                fallback_matches += 1
+            else:
+                missing_without_match += 1
+
+            missing_details.append({
+                'legacy_user_id': legacy_user_id,
+                'legacy_username': legacy_username or None,
+                'legacy_email': legacy_email or None,
+                'fallback_match': fallback_match,
+                'matched_local_user_pk': matched_local_user.pk if matched_local_user else None,
+                'determination_ids': determination_ids_by_legacy_user.get(legacy_user_id, []),
+            })
+
+        return {
+            'legacy_user_ids': set(determination_ids_by_legacy_user.keys()),
+            'mapped_legacy_user_ids': mapped_legacy_user_ids,
+            'missing_legacy_user_ids': missing_legacy_user_ids,
+            'fallback_matches': fallback_matches,
+            'missing_without_match': missing_without_match,
+            'missing_details': missing_details,
+        }
+
+    def _run_import_missing_images(
+        self,
+        legacy_db_config,
+        app,
+        observation_field_map,
+        limit=None,
+        only_legacy_user_id=None,
+        image_root=None,
+        image_base_url=None,
+    ):
+        observations = self._fetch_symfony_observations(
+            legacy_db_config=legacy_db_config,
+            limit=limit,
+            only_legacy_user_id=only_legacy_user_id,
+        )
+        determination_ids = [row['determination_id'] for row in observations]
+        images_by_determination = self._fetch_symfony_determination_images(
+            legacy_db_config=legacy_db_config,
+            determination_ids=determination_ids,
+            image_root=image_root,
+            image_base_url=image_base_url,
+        )
+        image_field_uuid = self._find_observation_field_uuid(
+            observation_field_map,
+            labels=['Fotos', 'Foto', 'Photos', 'Photo', 'Images', 'Image', 'Bilder'],
+        )
+        if not image_field_uuid:
+            raise CommandError('Could not find image field in observation form.')
+
+        stats = {
+            'processed': 0,
+            'datasets_found': 0,
+            'datasets_missing': 0,
+            'observations_with_found_images': 0,
+            'images_created': 0,
+            'images_existing': 0,
+            'images_not_found': 0,
+            'images_failed': 0,
+        }
+        not_found_images = []
+
+        for legacy_observation in observations:
+            stats['processed'] += 1
+            determination_id = legacy_observation['determination_id']
+            legacy_images = images_by_determination.get(determination_id, [])
+            found_legacy_images = [
+                legacy_image for legacy_image in legacy_images if legacy_image.get('found')
+            ]
+            not_found_legacy_images = [
+                legacy_image for legacy_image in legacy_images if not legacy_image.get('found')
+            ]
+            if found_legacy_images:
+                stats['observations_with_found_images'] += 1
+            stats['images_not_found'] += len(not_found_legacy_images)
+            for legacy_image in not_found_legacy_images:
+                not_found_images.append({
+                    'determination_id': determination_id,
+                    'image_id': legacy_image.get('image_id'),
+                    'path': legacy_image.get('path'),
+                    'filename': legacy_image.get('filename'),
+                })
+
+            dataset = self._find_dataset_by_legacy_determination_id(
+                app=app,
+                determination_id=determination_id,
+            )
+            if dataset is None:
+                stats['datasets_missing'] += 1
+                continue
+            stats['datasets_found'] += 1
+
+            if not found_legacy_images:
+                continue
+
+            existing_image_count = DatasetImages.objects.filter(
+                dataset=dataset,
+                field_uuid=image_field_uuid,
+            ).count()
+
+            for index, legacy_image in enumerate(found_legacy_images):
+                if index < existing_image_count:
+                    stats['images_existing'] += 1
+                    continue
+                imported = self._import_legacy_image(
+                    dataset=dataset,
+                    field_uuid=image_field_uuid,
+                    legacy_image=legacy_image,
+                )
+                if imported:
+                    stats['images_created'] += 1
+                else:
+                    stats['images_failed'] += 1
+
+        self.stdout.write('Missing-image import summary:')
+        for key, value in stats.items():
+            self.stdout.write(f'  {key}: {value}')
+        if not_found_images:
+            self.stdout.write('')
+            self.stdout.write(self.style.WARNING('Legacy images not found:'))
+            for image in not_found_images:
+                locator = image.get('path') or image.get('filename') or f"image_id={image.get('image_id')}"
+                self.stdout.write(
+                    f"  - determination_id={image['determination_id']}, "
+                    f"image_id={image.get('image_id')}, "
+                    f"source={locator}"
+                )
+
+    def _get_observation_form(self, form_name, app=None, persist=False):
+        if app is not None:
+            form_definition, source_path = self._find_observation_form_in_app_files(
+                app=app,
+                form_name=form_name,
+            )
+            if form_definition is not None:
+                if persist:
+                    observation_form, created = ObservationForm.objects.get_or_create(
+                        uuid=form_definition['uuid'],
+                        version=form_definition['version'],
+                        defaults={'definition': form_definition},
+                    )
+                    if not created and observation_form.definition != form_definition:
+                        raise CommandError(
+                            f'Observation form {form_definition["uuid"]} version '
+                            f'{form_definition["version"]} already exists in the database with '
+                            'different content.'
+                        )
+                else:
+                    observation_form = ObservationForm(
+                        uuid=form_definition['uuid'],
+                        version=form_definition['version'],
+                        definition=form_definition,
+                    )
+                observation_form.app_file_source = source_path
+                return observation_form
+
         exact = ObservationForm.objects.filter(definition__name=form_name).order_by('-version', '-pk').first()
         if exact:
             return exact
@@ -457,8 +1028,76 @@ class Command(BaseCommand):
                 return observation_form
 
         raise CommandError(
-            f'Could not find ObservationForm with definition.name "{form_name}".'
+            f'Could not find ObservationForm with definition.name "{form_name}" in the '
+            f'database or app files{f" for app \"{app.name}\"" if app else ""}.'
         )
+
+    def _find_observation_form_in_app_files(self, app, form_name):
+        wanted = (form_name or '').strip().casefold()
+        candidates = []
+        searched_roots = set()
+
+        for app_state in ('review',):
+            try:
+                root = app.get_installed_app_path(app_state)
+                if not root or not os.path.isdir(root) or os.path.realpath(root) in searched_roots:
+                    continue
+                searched_roots.add(os.path.realpath(root))
+                features = app.get_features(app_state=app_state)
+                generic_form_entries = ((features.get('GenericForm') or {}).get('list') or [])
+            except FileNotFoundError:
+                continue
+            except (OSError, TypeError, ValueError) as exc:
+                raise CommandError(
+                    f'Could not inspect {app_state} app files for observation forms: {exc}'
+                ) from exc
+
+            for entry in generic_form_entries:
+                relative_path = entry.get('path') if isinstance(entry, dict) else None
+                if not relative_path:
+                    continue
+                form_path = os.path.realpath(
+                    os.path.join(root, str(relative_path).lstrip('/'))
+                )
+                if os.path.commonpath((os.path.realpath(root), form_path)) != os.path.realpath(root):
+                    raise CommandError(
+                        f'Invalid observation form path outside app root: {relative_path}'
+                    )
+                if not os.path.isfile(form_path):
+                    continue
+
+                try:
+                    with open(form_path, 'r', encoding='utf-8') as form_file:
+                        definition = json.load(form_file)
+                except (OSError, json.JSONDecodeError) as exc:
+                    raise CommandError(
+                        f'Could not read observation form from "{form_path}": {exc}'
+                    ) from exc
+
+                name = (definition or {}).get('name')
+                if isinstance(name, str) and name.strip().casefold() == wanted:
+                    if not definition.get('uuid') or definition.get('version') is None:
+                        raise CommandError(
+                            f'Observation form "{form_path}" is missing uuid or version.'
+                        )
+                    candidates.append((definition, form_path))
+
+        if not candidates:
+            return None, None
+
+        try:
+            definition, source_path = max(
+                candidates,
+                key=lambda candidate: (
+                    int(candidate[0]['version']),
+                    candidate[1],
+                ),
+            )
+        except (TypeError, ValueError) as exc:
+            raise CommandError(
+                f'Observation form "{form_name}" has an invalid version in app files.'
+            ) from exc
+        return definition, source_path
 
     def _build_observation_form_field_map(self, observation_form):
         field_map = {
@@ -491,6 +1130,37 @@ class Command(BaseCommand):
                     return uuid
 
         return None
+
+    def _observation_form_field_allows_choice(
+        self,
+        observation_form,
+        field_uuid,
+        value,
+    ):
+        if observation_form is None or not field_uuid:
+            return True
+
+        field = next(
+            (
+                form_field
+                for form_field in (observation_form.definition or {}).get('fields', [])
+                if form_field.get('uuid') == field_uuid
+            ),
+            None,
+        )
+        if field is None:
+            return True
+
+        definition = field.get('definition') or {}
+        choice_set = definition.get('choiceSet')
+        if choice_set is not None:
+            return value in ((choice_set.get('classes') or {}))
+
+        choices = definition.get('choices')
+        if choices is not None:
+            return value in [choice[0] for choice in choices if len(choice) >= 1]
+
+        return True
 
     def _build_dataset_data(self, legacy_observation, observation_form, observation_field_map, taxon_payload=None, object_classes_feature=None, morphotype_stats=None):
         data = {}
@@ -535,14 +1205,24 @@ class Command(BaseCommand):
 
         morphotype_field_uuid = self._find_observation_field_uuid(
             observation_field_map,
-            labels=['Morphotype'],
+            role='morphotype',
+            labels=['Morphotype', 'Morphotyp'],
         )
+        if not morphotype_field_uuid and observation_form is not None:
+            morphotype_field_uuid = (observation_form.definition or {}).get('morphotypeField')
         if morphotype_field_uuid and morphotype_scientific_name is not None:
             if morphotype_stats is not None:
                 morphotype_stats['with_morphotype'] += 1
             morphotype_obj = self._resolve_morphotype_instance(morphotype_scientific_name, object_classes_feature)
-            if morphotype_obj is not None:
-                data[morphotype_field_uuid] = morphotype_obj.pk
+            if (
+                morphotype_obj is not None
+                and self._observation_form_field_allows_choice(
+                    observation_form,
+                    morphotype_field_uuid,
+                    morphotype_obj.scientific_name,
+                )
+            ):
+                data[morphotype_field_uuid] = morphotype_obj.scientific_name
                 if morphotype_stats is not None:
                     morphotype_stats['resolved'] += 1
             elif morphotype_stats is not None:
@@ -552,6 +1232,29 @@ class Command(BaseCommand):
                 if determination_id is not None:
                     entry['determination_ids'].append(determination_id)
 
+        object_class_scientific_name = taxa_map_entry.get('object_class')
+        object_class_field_uuid = self._find_observation_field_uuid(
+            observation_field_map,
+            role='objectClass',
+            labels=['Teil', 'Objektklasse', 'Object Class'],
+        )
+        if not object_class_field_uuid and observation_form is not None:
+            object_class_field_uuid = (observation_form.definition or {}).get('objectClassField')
+        if object_class_field_uuid and object_class_scientific_name is not None:
+            object_class_obj = self._resolve_object_class_instance(
+                object_class_scientific_name,
+                object_classes_feature,
+            )
+            if (
+                object_class_obj is not None
+                and self._observation_form_field_allows_choice(
+                    observation_form,
+                    object_class_field_uuid,
+                    object_class_obj.scientific_name,
+                )
+            ):
+                data[object_class_field_uuid] = object_class_obj.scientific_name
+
         condition_value = self._legacy_condition_value(legacy_sciencename, morphotype_scientific_name)
         condition_field_uuid = self._find_observation_field_uuid(
             observation_field_map,
@@ -560,17 +1263,41 @@ class Command(BaseCommand):
         if condition_field_uuid and condition_value is not None:
             data[condition_field_uuid] = condition_value
 
+        distance_field_uuid = self._find_observation_field_uuid(
+            observation_field_map,
+            labels=['Streckenlänge in Metern', 'Zurückgelegte Distanz', 'Strecke', 'Distanz'],
+        )
+        distance_value = self._legacy_distance_value(legacy_observation.get('distance'))
+        if distance_field_uuid and distance_value is not None:
+            data[distance_field_uuid] = distance_value
+
         comment_field_uuid = self._find_observation_field_uuid(
             observation_field_map,
             labels=['Kommentar'],
         )
-        if comment_field_uuid:
-            data[comment_field_uuid] = self._build_legacy_comment(legacy_observation, taxon_payload)
+        legacy_comment = self._build_legacy_comment(legacy_observation, taxon_payload)
+        if comment_field_uuid and legacy_comment:
+            data[comment_field_uuid] = legacy_comment
 
-        data['legacyImport'] = {
+        allowed_field_uuids = {
+            field.get('uuid')
+            for field in ((observation_form.definition or {}).get('fields', []) if observation_form else [])
+            if field.get('uuid')
+        }
+        if not allowed_field_uuids:
+            return data
+        return {
+            field_uuid: value
+            for field_uuid, value in data.items()
+            if field_uuid in allowed_field_uuids
+        }
+
+    def _build_dataset_legacy_data(self, legacy_observation, taxon_payload):
+        return {
             'source': 'beachexplorer',
             'provider': 'symfony',
             'determinationId': legacy_observation.get('determination_id'),
+            'legacyUserId': legacy_observation.get('legacy_user_id'),
             'speciesId': legacy_observation.get('legacy_species_id'),
             'speciesSciencename': legacy_observation.get('species_sciencename'),
             'speciesMatched': bool(taxon_payload),
@@ -579,19 +1306,29 @@ class Command(BaseCommand):
             'oldspeciesids': legacy_observation.get('oldspeciesids'),
             'address': legacy_observation.get('address'),
             'distance': legacy_observation.get('distance'),
+            'comments': legacy_observation.get('legacy_comments'),
         }
 
-        return data
-
     def _build_legacy_comment(self, legacy_observation, taxon_payload):
-        legacy_species_name = legacy_observation.get('species_sciencename') or 'unknown'
-        if taxon_payload:
-            return f'Imported from legacy be_determination #{legacy_observation.get("determination_id")}'
+        legacy_comments = (legacy_observation.get('legacy_comments') or '').strip()
+        if legacy_comments:
+            return legacy_comments
 
-        return (
-            f'Imported from legacy be_determination #{legacy_observation.get("determination_id")}. '
-            f'Species mapping pending for "{legacy_species_name}".'
-        )
+        return None
+
+    def _legacy_distance_value(self, distance):
+        distance_values = {
+            0: '0-10',
+            1: '10-100',
+            2: '100-1000',
+            3: '1000+',
+        }
+        if distance is None:
+            return None
+        try:
+            return distance_values[int(distance)]
+        except (TypeError, ValueError):
+            return None
 
     def _resolve_morphotype_instance(self, scientific_name, object_classes_feature=None):
         if not scientific_name:
@@ -604,14 +1341,25 @@ class Command(BaseCommand):
             qs = qs.filter(object_classes=object_classes_feature)
         return qs.first()
 
+    def _resolve_object_class_instance(self, scientific_name, object_classes_feature=None):
+        if not scientific_name:
+            return None
+        qs = ObjectClass.objects.filter(
+            scientific_name=scientific_name,
+            category=CATEGORY_OBJECT_CLASS,
+        )
+        if object_classes_feature is not None:
+            qs = qs.filter(object_classes=object_classes_feature)
+        return qs.first()
+
     def _extract_morphotype(self, scientific_name):
         if not scientific_name:
             return None
 
         name = scientific_name.strip()
         mapped = TAXA_MAP.get(name) or {}
-        if mapped.get('morphotype'):
-            return mapped['morphotype']
+        if name in TAXA_MAP:
+            return mapped.get('morphotype')
 
         lowered = name.casefold()
 
@@ -675,11 +1423,20 @@ class Command(BaseCommand):
         if not isinstance(geometry, dict):
             return None
 
+        coordinates = geometry.get('coordinates')
+        swap_point_coordinates = getattr(self, '_swap_point_coordinates', True)
+        if (
+            swap_point_coordinates
+            and isinstance(coordinates, list)
+            and len(coordinates) >= 2
+        ):
+            coordinates = [coordinates[1], coordinates[0]]
+
         return {
             'type': 'Feature',
             'geometry': {
                 'type': geometry.get('type'),
-                'coordinates': geometry.get('coordinates'),
+                'coordinates': coordinates,
                 'crs': {
                     'type': 'name',
                     'properties': {
@@ -708,14 +1465,45 @@ class Command(BaseCommand):
             legacy_user_info__symfony__id=str(legacy_user_id),
         ).first()
 
-    def _create_or_get_dataset(self, app, observation_form, user, dataset_data, legacy_observation, commit=False):
-        legacy_determination_id = legacy_observation['determination_id']
-        existing = Dataset.objects.filter(
+    def _find_dataset_by_legacy_determination_id(self, app, determination_id):
+        dataset = Dataset.objects.filter(
             app_uuid=app.uuid,
-            data__legacyImport__determinationId=legacy_determination_id,
+            legacy_data__source='beachexplorer',
+            legacy_data__provider='symfony',
+            legacy_data__determinationId=determination_id,
+        ).first()
+        if dataset:
+            return dataset
+
+        return Dataset.objects.filter(
+            app_uuid=app.uuid,
+            data__legacyImport__determinationId=determination_id,
         ).first()
 
+    def _create_or_get_dataset(
+        self,
+        app,
+        observation_form,
+        user,
+        dataset_data,
+        dataset_legacy_data,
+        legacy_observation,
+        commit=False,
+    ):
+        legacy_determination_id = legacy_observation['determination_id']
+        existing = self._find_dataset_by_legacy_determination_id(
+            app=app,
+            determination_id=legacy_determination_id,
+        )
+
         if existing:
+            if commit:
+                existing.data = dataset_data
+                existing.legacy_data = dataset_legacy_data
+                existing.observation_form = observation_form
+                if existing.user is None and user is not None:
+                    existing.user = user
+                existing.save()
             return existing, False
 
         if not commit:
@@ -726,16 +1514,18 @@ class Command(BaseCommand):
                 app_uuid=app.uuid,
                 observation_form=observation_form,
                 data=dataset_data,
+                legacy_data=dataset_legacy_data,
                 created_at=datetime.now(tz=dt_timezone.utc),
-                client_id=f'legacy-symfony-user-{legacy_observation.get("legacy_user_id")}',
+                client_id=self._build_legacy_client_id(legacy_observation),
                 platform='legacy-import',
                 user=None,
             )
             dataset.save()
 
             # Avoid triggering dataset-created points from Dataset.save() for migration data.
-            Dataset.objects.filter(pk=dataset.pk).update(user=user)
-            dataset.user = user
+            if user is not None:
+                Dataset.objects.filter(pk=dataset.pk).update(user=user)
+                dataset.user = user
 
             return dataset, True
 
@@ -849,6 +1639,244 @@ class Command(BaseCommand):
             }
 
         return None
+
+    # --check-observation-form helpers
+
+    def _run_check_observation_form(
+        self,
+        legacy_db_config,
+        app,
+        observation_form,
+        observation_field_map,
+        object_classes_feature,
+        limit=None,
+        only_legacy_user_id=None,
+        image_root=None,
+        image_base_url=None,
+    ):
+        observations = self._fetch_symfony_observations(
+            legacy_db_config=legacy_db_config,
+            limit=limit,
+            only_legacy_user_id=only_legacy_user_id,
+        )
+        determination_ids = [row['determination_id'] for row in observations]
+        images_by_determination = self._fetch_symfony_determination_images(
+            legacy_db_config=legacy_db_config,
+            determination_ids=determination_ids,
+            image_root=image_root,
+            image_base_url=image_base_url,
+        )
+
+        target_fields = {
+            'Art': self._find_observation_field_uuid(
+                observation_field_map, role='taxonomicReference', labels=['Art', 'Taxon', 'Species']
+            ),
+            'Ort': self._find_observation_field_uuid(
+                observation_field_map, role='geographicReference', labels=['Ort', 'Punkt']
+            ),
+            'Datum': self._find_observation_field_uuid(
+                observation_field_map, role='temporalReference', labels=['Datum', 'Zeitpunkt']
+            ),
+            'Anzahl': self._find_observation_field_uuid(
+                observation_field_map, labels=['Anzahl', 'Menge']
+            ),
+            'Zustand': self._find_observation_field_uuid(
+                observation_field_map, labels=['Zustand']
+            ),
+            'Morphotyp': self._find_observation_field_uuid(
+                observation_field_map, role='morphotype', labels=['Morphotyp', 'Morphotype']
+            ),
+            'Teil': self._find_observation_field_uuid(
+                observation_field_map, role='objectClass', labels=['Teil', 'Objektklasse', 'Object Class']
+            ),
+            'Fotos': self._find_observation_field_uuid(
+                observation_field_map,
+                labels=['Fotos', 'Foto', 'Photos', 'Photo', 'Images', 'Image', 'Bilder'],
+            ),
+            'Streckenlänge': self._find_observation_field_uuid(
+                observation_field_map,
+                labels=['Streckenlänge in Metern', 'Zurückgelegte Distanz', 'Strecke', 'Distanz'],
+            ),
+            'Kommentar': self._find_observation_field_uuid(
+                observation_field_map, labels=['Kommentar']
+            ),
+        }
+
+        missing_form_fields = [
+            label for label, field_uuid in target_fields.items()
+            if field_uuid is None
+        ]
+
+        fully_covered = 0
+        not_fully_covered_ids = []
+        coverage_failures = []
+        missing_required_fields = defaultdict(set)
+        coverage = defaultdict(lambda: {'available': 0, 'covered': 0})
+
+        required_fields = {
+            field.get('uuid'): ((field.get('definition') or {}).get('label') or field.get('uuid'))
+            for field in observation_form.definition.get('fields', [])
+            if (field.get('definition') or {}).get('required')
+        }
+
+        for legacy_observation in observations:
+            determination_id = legacy_observation['determination_id']
+            legacy_species_payload = {
+                'legacy_species_id': legacy_observation.get('legacy_species_id'),
+                'sciencename': legacy_observation.get('species_sciencename'),
+            }
+            taxon_payload = self.lookup_species_in_backbone_taxonomy(
+                legacy_species_payload=legacy_species_payload,
+                object_classes=object_classes_feature,
+            )
+            dataset_data = self._build_dataset_data(
+                legacy_observation=legacy_observation,
+                observation_form=observation_form,
+                observation_field_map=observation_field_map,
+                taxon_payload=taxon_payload,
+                object_classes_feature=object_classes_feature,
+            )
+
+            observation_missing_required = False
+            failed_fields = []
+            for field_uuid, label in required_fields.items():
+                if field_uuid not in dataset_data:
+                    missing_required_fields[label].add(determination_id)
+                    observation_missing_required = True
+                    failed_fields.append(f'{label} (required, no mapped value)')
+
+            available_covered = {
+                'Art': (
+                    bool(legacy_observation.get('species_sciencename')),
+                    bool(dataset_data.get(target_fields['Art'])) if target_fields['Art'] else False,
+                ),
+                'Ort': (
+                    bool(legacy_observation.get('point_geojson')),
+                    bool(dataset_data.get(target_fields['Ort'])) if target_fields['Ort'] else False,
+                ),
+                'Datum': (
+                    bool(legacy_observation.get('observation_date')),
+                    bool(dataset_data.get(target_fields['Datum'])) if target_fields['Datum'] else False,
+                ),
+                'Anzahl': (
+                    legacy_observation.get('amount') is not None,
+                    bool(dataset_data.get(target_fields['Anzahl'])) if target_fields['Anzahl'] else False,
+                ),
+                'Zustand': (
+                    self._legacy_condition_value(
+                        legacy_observation.get('species_sciencename') or '',
+                        self._extract_morphotype(legacy_observation.get('species_sciencename') or ''),
+                    ) is not None,
+                    bool(dataset_data.get(target_fields['Zustand'])) if target_fields['Zustand'] else False,
+                ),
+                'Morphotyp': (
+                    self._extract_morphotype(legacy_observation.get('species_sciencename') or '') is not None,
+                    bool(dataset_data.get(target_fields['Morphotyp'])) if target_fields['Morphotyp'] else False,
+                ),
+                'Teil': (
+                    (TAXA_MAP.get(legacy_observation.get('species_sciencename') or '') or {}).get('object_class') is not None,
+                    bool(dataset_data.get(target_fields['Teil'])) if target_fields['Teil'] else False,
+                ),
+                'Fotos': (
+                    any(
+                        image.get('found')
+                        for image in images_by_determination.get(determination_id, [])
+                    ),
+                    bool(target_fields['Fotos']) and any(
+                        image.get('found')
+                        for image in images_by_determination.get(determination_id, [])
+                    ),
+                ),
+                'Streckenlänge': (
+                    self._legacy_distance_value(legacy_observation.get('distance')) is not None,
+                    bool(dataset_data.get(target_fields['Streckenlänge'])) if target_fields['Streckenlänge'] else False,
+                ),
+                'Kommentar': (
+                    bool((legacy_observation.get('legacy_comments') or '').strip()),
+                    bool(target_fields['Kommentar']) and bool(dataset_data.get(target_fields['Kommentar'])),
+                ),
+            }
+
+            observation_covered = not observation_missing_required
+            for label, (available, covered) in available_covered.items():
+                if available:
+                    coverage[label]['available'] += 1
+                    if covered:
+                        coverage[label]['covered'] += 1
+                    else:
+                        observation_covered = False
+                        failed_fields.append(f'{label} (legacy data available, no mapped value)')
+
+            if observation_covered:
+                fully_covered += 1
+            else:
+                not_fully_covered_ids.append(determination_id)
+                coverage_failures.append({
+                    'determination_id': determination_id,
+                    'failed_fields': failed_fields,
+                    'species': legacy_observation.get('species_sciencename'),
+                    'morphotype': self._extract_morphotype(
+                        legacy_observation.get('species_sciencename') or ''
+                    ),
+                    'distance': legacy_observation.get('distance'),
+                    'comment': legacy_observation.get('legacy_comments'),
+                    'image_count': len(images_by_determination.get(determination_id, [])),
+                })
+
+        self.stdout.write('')
+        self.stdout.write('Observation form coverage:')
+        self.stdout.write(f'  Legacy observations checked: {len(observations)}')
+        self.stdout.write(f'  Fully covered: {fully_covered}')
+        self.stdout.write(f'  Not fully covered: {len(not_fully_covered_ids)}')
+        if not_fully_covered_ids:
+            preview = ', '.join(str(pk) for pk in not_fully_covered_ids[:20])
+            if len(not_fully_covered_ids) > 20:
+                preview += ', ...'
+            self.stdout.write(f'  Uncovered determination_ids: [{preview}]')
+
+        if coverage_failures:
+            self.stdout.write('')
+            self.stdout.write(self.style.WARNING('Detailed coverage failures:'))
+            for failure in coverage_failures:
+                details = [
+                    f'fields={", ".join(failure["failed_fields"])}',
+                    f'species={failure["species"] or "NULL"}',
+                ]
+                if failure['morphotype'] is not None:
+                    details.append(f'morphotype={failure["morphotype"]}')
+                if failure['distance'] is not None:
+                    details.append(f'distance={failure["distance"]}')
+                if failure['comment']:
+                    details.append(f'comment={json.dumps(failure["comment"], ensure_ascii=False)}')
+                if failure['image_count']:
+                    details.append(f'images={failure["image_count"]}')
+                self.stdout.write(
+                    f'  - determination_id={failure["determination_id"]}: '
+                    + '; '.join(details)
+                )
+
+        if missing_form_fields:
+            self.stdout.write(
+                self.style.WARNING(
+                    '  Form fields missing: ' + ', '.join(missing_form_fields)
+                )
+            )
+
+        for label in ('Art', 'Ort', 'Datum', 'Anzahl', 'Zustand', 'Morphotyp', 'Teil', 'Fotos', 'Streckenlänge', 'Kommentar'):
+            entry = coverage[label]
+            if entry['available']:
+                self.stdout.write(
+                    f'  {label}: {entry["covered"]}/{entry["available"]} observations with available data covered'
+                )
+
+        if missing_required_fields:
+            self.stdout.write('')
+            self.stdout.write(self.style.WARNING('Required form fields missing data:'))
+            for label, ids in sorted(missing_required_fields.items()):
+                preview = ', '.join(str(pk) for pk in sorted(ids)[:20])
+                if len(ids) > 20:
+                    preview += ', ...'
+                self.stdout.write(f'  - {label}: determination_ids=[{preview}]')
 
     # --check-taxa helpers
 
@@ -1117,6 +2145,31 @@ class Command(BaseCommand):
                 f'Could not read distinct sciencenames from legacy DB: {exc}.'
             ) from exc
 
+    def _fetch_symfony_users_by_ids(self, legacy_db_config, legacy_user_ids):
+        if not legacy_user_ids:
+            return {}
+
+        placeholders = ', '.join(['%s'] * len(legacy_user_ids))
+        sql = (
+            'SELECT id, username, email '
+            'FROM pd_user '
+            f'WHERE id IN ({placeholders})'
+        )
+
+        try:
+            with self._connect_legacy_db(legacy_db_config) as legacy_connection:
+                with legacy_connection.cursor() as cursor:
+                    sorted_ids = sorted(legacy_user_ids)
+                    cursor.execute(sql, sorted_ids)
+                    columns = [col[0] for col in cursor.description]
+                    rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+                    return {row['id']: row for row in rows if row.get('id') is not None}
+        except Exception as exc:
+            raise CommandError(
+                'Could not read pd_user from legacy DB while checking observation users: '
+                f'{exc}.'
+            ) from exc
+
     def _get_legacy_db_config(self, options):
         config = {
             'host': options.get('legacy_host'),
@@ -1170,10 +2223,25 @@ class Command(BaseCommand):
 
         where_sql = ' AND '.join(where_clauses)
 
+        image_priority_ordering = (
+            'CASE WHEN EXISTS ('
+            'SELECT 1 '
+            'FROM be_determination_image di '
+            'JOIN pd_file pf ON pf.id = di.image_id '
+            'WHERE di.determination_id = d.id '
+            'AND pf.deletedat IS NULL'
+            ') THEN 0 ELSE 1 END, '
+            'd.id ASC'
+        )
+
         sql = (
             'SELECT '
             'd.id AS determination_id, '
             'd.user_id AS legacy_user_id, '
+            'd.deletedby AS legacy_deletedby, '
+            'u.username AS legacy_username, '
+            'u.firstname AS legacy_firstname, '
+            'u.lastname AS legacy_lastname, '
             'd.species_id AS legacy_species_id, '
             'd.amount, '
             'd.date AS observation_date, '
@@ -1182,17 +2250,23 @@ class Command(BaseCommand):
             'd.oldspeciesids, '
             'd.address, '
             'd.distance, '
+            "(SELECT STRING_AGG(dc.content, E'\\n' ORDER BY dc.createdat ASC, dc.id ASC) "
+            'FROM be_determination_comment dc '
+            'WHERE dc.determination_id = d.id AND dc.deletedat IS NULL) AS legacy_comments, '
             'ST_AsGeoJSON(d.point::geometry) AS point_geojson, '
             's.sciencename AS species_sciencename '
             'FROM be_determination d '
             'LEFT JOIN be_species s ON s.id = d.species_id '
+            'LEFT JOIN pd_user u ON u.id = d.user_id '
             f'WHERE {where_sql} '
-            'ORDER BY d.id ASC'
         )
 
         if limit is not None:
+            sql += f' ORDER BY {image_priority_ordering}'
             sql += ' LIMIT %s'
             params.append(limit)
+        else:
+            sql += ' ORDER BY d.id ASC'
 
         try:
             with self._connect_legacy_db(legacy_db_config) as legacy_connection:
@@ -1240,3 +2314,316 @@ class Command(BaseCommand):
             ) from exc
 
         return grouped
+
+    def _fetch_symfony_determination_images(
+        self,
+        legacy_db_config,
+        determination_ids,
+        image_root=None,
+        image_base_url=None,
+    ):
+        if not determination_ids:
+            return defaultdict(list)
+
+        grouped = defaultdict(list)
+
+        try:
+            with self._connect_legacy_db(legacy_db_config) as legacy_connection:
+                placeholders = ', '.join(['%s'] * len(determination_ids))
+                with legacy_connection.cursor() as cursor:
+                    cursor.execute(
+                        (
+                            'SELECT di.determination_id, di.image_id, '
+                            'pf.filename, pf.filesize '
+                            'FROM be_determination_image di '
+                            'JOIN pd_file pf ON pf.id = di.image_id '
+                            f'WHERE di.determination_id IN ({placeholders}) '
+                            'AND pf.deletedat IS NULL '
+                            'ORDER BY di.determination_id, di.image_id'
+                        ),
+                        determination_ids,
+                    )
+                    columns = [col[0] for col in cursor.description]
+                    for row in cursor.fetchall():
+                        payload = dict(zip(columns, row))
+                        determination_id = payload['determination_id']
+                        path = payload.get('filename')
+                        size = self._parse_legacy_file_size(payload.get('filesize'))
+                        found = bool(path)
+
+                        if path:
+                            resolved_size, resolved_found = self._resolve_legacy_image_size(
+                                path=str(path),
+                                image_root=image_root,
+                                image_base_url=image_base_url,
+                                fallback_size=size,
+                            )
+                            if resolved_size is not None:
+                                size = resolved_size
+                            found = resolved_found
+                        image_record = {
+                            'data': None,
+                            'path': path,
+                            'filename': os.path.basename(str(path)) if path else None,
+                            'size': int(size) if size is not None else None,
+                            'found': found,
+                            'image_id': payload.get('image_id'),
+                        }
+                        grouped[determination_id].append(image_record)
+                        self._report_image_progress(image_record)
+
+                with legacy_connection.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        SELECT table_name
+                        FROM information_schema.columns
+                        WHERE table_schema = 'public'
+                          AND column_name = 'determination_id'
+                        GROUP BY table_name
+                        ORDER BY table_name
+                        """
+                    )
+                    candidate_tables = [row[0] for row in cursor.fetchall()]
+
+                image_tables = [
+                    table_name for table_name in candidate_tables
+                    if any(part in table_name.lower() for part in (
+                        'image', 'photo', 'picture', 'media', 'attachment', 'upload',
+                        'file', 'foto',
+                    ))
+                ]
+                if not image_tables:
+                    image_tables = candidate_tables
+
+                placeholders = ', '.join(['%s'] * len(determination_ids))
+
+                for table_name in image_tables:
+                    with legacy_connection.cursor() as cursor:
+                        cursor.execute(
+                            """
+                            SELECT column_name
+                            FROM information_schema.columns
+                            WHERE table_schema = 'public'
+                              AND table_name = %s
+                            ORDER BY ordinal_position
+                            """,
+                            [table_name],
+                        )
+                        columns = [row[0] for row in cursor.fetchall()]
+
+                        binary_column = next(
+                            (
+                                column for column in columns
+                                if column.lower() in (
+                                    'data', 'binarydata', 'binary_data', 'bytes',
+                                    'content', 'image', 'image_data', 'photo',
+                                )
+                            ),
+                            None,
+                        )
+                        size_column = next(
+                            (
+                                column for column in columns
+                                if column.lower() in (
+                                    'filesize', 'file_size', 'size', 'bytesize',
+                                    'byte_size', 'length',
+                                )
+                            ),
+                            None,
+                        )
+                        path_column = next(
+                            (
+                                column for column in columns
+                                if column.lower() in (
+                                    'path', 'filepath', 'file_path', 'filename',
+                                    'file_name', 'name', 'url', 'image_url',
+                                    'imagepath', 'image_path',
+                                )
+                            ),
+                            None,
+                        )
+
+                        if not (binary_column or path_column or size_column):
+                            continue
+
+                        quoted_table = '"' + table_name.replace('"', '""') + '"'
+                        cursor.execute(
+                            f'SELECT * FROM {quoted_table} '
+                            f'WHERE determination_id IN ({placeholders})',
+                            determination_ids,
+                        )
+                        result_columns = [col[0] for col in cursor.description]
+
+                        for row in cursor.fetchall():
+                            payload = dict(zip(result_columns, row))
+                            determination_id = payload.get('determination_id')
+
+                            data = payload.get(binary_column) if binary_column else None
+                            size = payload.get(size_column) if size_column else None
+                            path = payload.get(path_column) if path_column else None
+                            found = False
+
+                            if size is None and isinstance(data, (bytes, bytearray, memoryview)):
+                                size = len(data)
+                            elif size is None and isinstance(data, str):
+                                size = len(data.encode('utf-8'))
+
+                            if isinstance(data, (bytes, bytearray, memoryview)):
+                                found = len(data) > 0
+                            elif isinstance(data, str):
+                                found = bool(data)
+
+                            if path:
+                                size, found = self._resolve_legacy_image_size(
+                                    path=str(path),
+                                    image_root=image_root,
+                                    image_base_url=image_base_url,
+                                    fallback_size=size,
+                                )
+
+                            grouped[determination_id].append({
+                                'data': data,
+                                'path': path,
+                                'filename': os.path.basename(str(path)) if path else None,
+                                'size': int(size) if size is not None else None,
+                                'found': found,
+                            })
+        except Exception as exc:
+            raise CommandError(
+                'Could not inspect legacy image records: '
+                f"{exc}. Use --legacy-image-root or --legacy-image-base-url "
+                'for path-based image storage.'
+            ) from exc
+
+        return grouped
+
+    def _parse_legacy_file_size(self, value):
+        if value is None:
+            return None
+
+        text = str(value).strip().replace(',', '')
+        if not text:
+            return None
+
+        match = re.match(r'^([0-9]+(?:\.[0-9]+)?)(?:\s*([KMGT]?B|[KMGT])?)$', text, re.I)
+        if not match:
+            try:
+                return int(text)
+            except (TypeError, ValueError):
+                return None
+
+        number = float(match.group(1))
+        unit = (match.group(2) or 'B').upper()
+        multipliers = {
+            'B': 1,
+            'K': 1024,
+            'KB': 1024,
+            'M': 1024 ** 2,
+            'MB': 1024 ** 2,
+            'G': 1024 ** 3,
+            'GB': 1024 ** 3,
+            'T': 1024 ** 4,
+            'TB': 1024 ** 4,
+        }
+        return int(number * multipliers.get(unit, 1))
+
+    def _has_legacy_image_links(self, legacy_images):
+        return bool(legacy_images)
+
+    def _report_image_progress(self, image_record):
+        progress = getattr(self, '_count_image_sizes_progress', None)
+        if progress is None:
+            return
+
+        progress['checked'] += 1
+        if image_record.get('found'):
+            progress['found'] += 1
+            size = image_record.get('size')
+            if size is not None:
+                progress['known_bytes'] += int(size)
+        else:
+            progress['not_found'] += 1
+
+        if progress['checked'] % 10 == 0:
+            self.stdout.write(
+                f"Checked {progress['checked']} images: "
+                f"{progress['found']} found, {progress['not_found']} not found, "
+                f"known size {progress['known_bytes']} bytes "
+                f"({self._format_bytes(progress['known_bytes'])})"
+            )
+
+    def _resolve_legacy_image_size(
+        self,
+        path,
+        image_root=None,
+        image_base_url=None,
+        fallback_size=None,
+    ):
+        if image_root:
+            local_path = os.path.join(image_root, path.lstrip('/'))
+            if os.path.isfile(local_path):
+                return os.path.getsize(local_path), True
+
+        if image_base_url:
+            url = urljoin(image_base_url.rstrip('/') + '/', path.lstrip('/'))
+            try:
+                request = Request(url, method='HEAD')
+                with urlopen(request, timeout=15) as response:
+                    content_length = response.headers.get('Content-Length')
+                    if content_length is not None:
+                        return int(content_length), True
+                    return None, True
+            except HTTPError as exc:
+                if exc.code in (405, 501):
+                    # HEAD is intentionally the only network operation in image evaluation.
+                    return fallback_size, False
+                return None, False
+            except (URLError, ValueError, OSError):
+                return None, False
+
+        return None, False
+
+    def _import_legacy_image(self, dataset, field_uuid, legacy_image):
+        data = legacy_image.get('data')
+        filename = legacy_image.get('filename') or 'legacy-image.jpg'
+
+        if isinstance(data, memoryview):
+            data = data.tobytes()
+        if isinstance(data, bytearray):
+            data = bytes(data)
+        if isinstance(data, str):
+            data = data.encode('utf-8')
+
+        if not isinstance(data, bytes):
+            path = legacy_image.get('path')
+            if not path:
+                return False
+
+            local_path = getattr(self, '_legacy_image_root', None)
+            if local_path:
+                candidate = os.path.join(local_path, str(path).lstrip('/'))
+                if os.path.isfile(candidate):
+                    with open(candidate, 'rb') as image_file:
+                        data = image_file.read()
+
+        if not isinstance(data, bytes):
+            image_base_url = getattr(self, '_legacy_image_base_url', None)
+            path = legacy_image.get('path')
+            if image_base_url and path:
+                url = urljoin(image_base_url.rstrip('/') + '/', str(path).lstrip('/'))
+                try:
+                    with urlopen(url, timeout=30) as response:
+                        data = response.read()
+                        filename = filename or os.path.basename(url)
+                except (URLError, HTTPError, OSError):
+                    return False
+
+        if not isinstance(data, bytes) or not data:
+            return False
+
+        dataset_image = DatasetImages(
+            dataset=dataset,
+            field_uuid=field_uuid,
+        )
+        dataset_image.image.save(filename, ContentFile(data), save=True)
+        return True

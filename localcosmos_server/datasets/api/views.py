@@ -123,7 +123,7 @@ class ListCreateDataset(AppUUIDSerializerMixin, generics.ListCreateAPIView):
         elif 'client_id' in self.request.GET:
             queryset = queryset.filter(client_id=self.request.GET['client_id'])
 
-        return queryset
+        return queryset.order_by('-pk')
 
     def get_serializer(self, *args, **kwargs):
 
@@ -196,6 +196,53 @@ class GetFilteredDatasets(generics.GenericAPIView):
             return Response(serializer.data)
         
         return Response(filter_serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+class DatasetImagesByTaxon(generics.GenericAPIView):
+    permission_classes = (AppMustExist,)
+    renderer_classes = (CamelCaseJSONRenderer,)
+
+    def get(self, request, *args, **kwargs):
+        taxon_source = request.GET.get('taxon_source') or request.GET.get('taxonSource')
+        taxon_nuid = request.GET.get('taxon_nuid') or request.GET.get('taxonNuid')
+        exclude_uuid = request.GET.get('exclude_uuid') or request.GET.get('excludeUuid')
+
+        if not taxon_source or not taxon_nuid:
+            return Response(
+                {'detail': 'taxon_source and taxon_nuid are required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            limit = min(max(int(request.GET.get('limit', 10)), 1), 10)
+        except (TypeError, ValueError):
+            limit = 10
+
+        datasets = Dataset.objects.filter(
+            app_uuid=kwargs['app_uuid'],
+            taxon_source=taxon_source,
+            taxon_nuid=taxon_nuid,
+            is_published=True,
+        ).exclude(uuid=exclude_uuid) if exclude_uuid else Dataset.objects.filter(
+            app_uuid=kwargs['app_uuid'],
+            taxon_source=taxon_source,
+            taxon_nuid=taxon_nuid,
+            is_published=True,
+        )
+
+        images = (
+            DatasetImages.objects
+            .filter(dataset__in=datasets)
+            .select_related('dataset')
+            .order_by('-dataset__pk', 'pk')
+        )
+
+        serialized_images = []
+        for image in images[:limit]:
+            serialized = DatasetImagesSerializer(image, context={'request': request}).data
+            serialized_images.append(serialized)
+
+        return Response({'images': serialized_images})
 
 
 class ManageDataset(AppUUIDSerializerMixin, generics.RetrieveUpdateDestroyAPIView):

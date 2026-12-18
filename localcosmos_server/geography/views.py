@@ -3,6 +3,7 @@ from localcosmos_server.view_mixins import AppMixin
 from localcosmos_server.generic_views import AjaxDeleteView
 from django.urls import reverse
 from django.shortcuts import get_object_or_404
+from django.db.models import Q
 
 from django.contrib.gis.geos import GEOSGeometry, MultiPolygon
 
@@ -44,7 +45,18 @@ class GetCategoryPolygons(AppMixin, TemplateView):
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
         category_id = self.kwargs['category_id']
-        context['category'] = get_object_or_404(PolygonCategory, app=self.app, id=category_id)
+        category = get_object_or_404(PolygonCategory, app=self.app, id=category_id)
+        polygon_search_term = (self.request.GET.get('polygon_search') or '').strip()
+        polygons_queryset = category.polygons
+        if polygon_search_term:
+            polygons_queryset = polygons_queryset.filter(
+                Q(name__icontains=polygon_search_term)
+                | Q(code__icontains=polygon_search_term)
+                | Q(parent_area_name__icontains=polygon_search_term)
+            )
+        context['category'] = category
+        context['polygon_search_term'] = polygon_search_term
+        context['polygons_queryset'] = polygons_queryset
         return context
 
 
@@ -118,6 +130,7 @@ class ManagePolygon(AppMixin, FormView):
         context['category'] = self.category
         context['geography_polygon'] = self.geography_polygon
         context['geojson_geometry_4326'] = self.geojson_geometry_4326
+        print(self.geojson_geometry_4326)
         return context
     
     
@@ -127,6 +140,7 @@ class ManagePolygon(AppMixin, FormView):
         if self.geography_polygon:
             initial['name'] = self.geography_polygon.name
             initial['code'] = self.geography_polygon.code
+            initial['parent_area_name'] = self.geography_polygon.parent_area_name
 
         if self.geojson_geometry_4326:
             initial['polygon'] = json.dumps(self.geojson_geometry_4326)
@@ -177,6 +191,7 @@ class ManagePolygon(AppMixin, FormView):
         
         name = form.cleaned_data['name']
         code = form.cleaned_data['code']
+        parent_area_name = form.cleaned_data['parent_area_name']
         if self.geography_polygon is None:
             self.geography_polygon = GeographyPolygon()
         
@@ -195,6 +210,7 @@ class ManagePolygon(AppMixin, FormView):
             
         self.geography_polygon.name = name
         self.geography_polygon.code = code
+        self.geography_polygon.parent_area_name = parent_area_name
         self.geography_polygon.geometry = multipoly
         self.geography_polygon.app = self.app
         self.geography_polygon.category = self.category

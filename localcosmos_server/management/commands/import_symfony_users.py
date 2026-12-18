@@ -1,8 +1,18 @@
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.contrib.contenttypes.models import ContentType
+from django.db import transaction
 
 import os
+import hashlib
+import mimetypes
+from urllib.parse import quote
+from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
+
+from localcosmos_server.models import ServerContentImage, ServerImageStore
 
 
 # Migration scope (draft):
@@ -86,6 +96,22 @@ class Command(BaseCommand):
             help='Optional PostgreSQL sslmode for legacy DB connection.',
         )
         parser.add_argument(
+            '--legacy-image-root',
+            default=os.environ.get('LEGACY_IMAGE_ROOT'),
+            help='Local filesystem root containing legacy uploaded files.',
+        )
+        parser.add_argument(
+            '--legacy-image-base-url',
+            required=True,
+            help='Base URL for legacy uploaded files.',
+        )
+        parser.add_argument(
+            '--profile-picture-error-limit',
+            type=int,
+            default=20,
+            help='Maximum number of detailed profile picture errors to print. Default: 20.',
+        )
+        parser.add_argument(
             '--run-id',
             default=None,
             help=(
@@ -159,6 +185,19 @@ class Command(BaseCommand):
 
         if not rows:
             self.stdout.write(self.style.WARNING('No pd_user rows found.'))
+            self._print_import_summary(commit=False, stats={
+                'processed': 0,
+                'created': 0,
+                'updated': 0,
+                'profile_pictures_created': 0,
+                'profile_pictures_skipped': 0,
+                'profile_pictures_failed': 0,
+                'profile_picture_failure_reasons': {},
+                'profile_picture_errors_logged': 0,
+                'skipped_conflict': 0,
+                'skipped_invalid': 0,
+                'errors': 0,
+            })
             return
 
         # Default mode is dry-run unless --commit is provided.
@@ -172,6 +211,11 @@ class Command(BaseCommand):
             'processed': 0,
             'created': 0,
             'updated': 0,
+            'profile_pictures_created': 0,
+            'profile_pictures_skipped': 0,
+            'profile_pictures_failed': 0,
+            'profile_picture_failure_reasons': {},
+            'profile_picture_errors_logged': 0,
             'skipped_conflict': 0,
             'skipped_invalid': 0,
             'errors': 0,
@@ -244,6 +288,13 @@ class Command(BaseCommand):
                         )
 
                         if commit:
+                            profile_result = self._import_profile_picture(
+                                existing_user,
+                                row,
+                                options,
+                            )
+                            self._record_profile_picture_result(stats, row, profile_result, options)
+
                             self._annotate_conflict_on_existing_user(
                                 existing_user=existing_user,
                                 row=row,
@@ -258,6 +309,12 @@ class Command(BaseCommand):
                     if commit:
                         self._apply_user_fields(existing_user, row, legacy_info)
                         existing_user.save()
+                        profile_result = self._import_profile_picture(
+                            existing_user,
+                            row,
+                            options,
+                        )
+                        self._record_profile_picture_result(stats, row, profile_result, options)
 
                     self.stdout.write(
                         self.style.SUCCESS(
@@ -272,6 +329,12 @@ class Command(BaseCommand):
                     user = user_model.objects.create_user(username=username, email=email, password=None)
                     self._apply_user_fields(user, row, legacy_info)
                     user.save()
+                    profile_result = self._import_profile_picture(
+                        user,
+                        row,
+                        options,
+                    )
+                    self._record_profile_picture_result(stats, row, profile_result, options)
 
                 self.stdout.write(
                     self.style.SUCCESS(
@@ -284,11 +347,6 @@ class Command(BaseCommand):
                 self.stdout.write(
                     self.style.ERROR(f"Failed pd_user id={row['id']}: {exc}")
                 )
-
-        self.stdout.write('')
-        self.stdout.write('Import summary:')
-        for key, value in stats.items():
-            self.stdout.write(f'  {key}: {value}')
 
         if conflict_details:
             self.stdout.write('')
@@ -304,6 +362,47 @@ class Command(BaseCommand):
             self.stdout.write(
                 self.style.WARNING('Dry-run only. Re-run with --commit to persist changes.')
             )
+
+        self.stdout.write('')
+        self._print_import_summary(commit=commit, stats=stats)
+
+    def _print_import_summary(self, commit, stats):
+        imported_label = 'Imported' if commit else 'Would import'
+        updated_label = 'Updated' if commit else 'Would update'
+        not_imported = (
+            stats['skipped_conflict'] +
+            stats['skipped_invalid'] +
+            stats['errors']
+        )
+
+        self.stdout.write('')
+        self.stdout.write('Import summary:')
+        self.stdout.write(f'  Processed: {stats["processed"]}')
+        self.stdout.write(f'  {imported_label}: {stats["created"]}')
+        self.stdout.write(f'  {updated_label}: {stats["updated"]}')
+        self.stdout.write(f'  Already existed: {stats["skipped_conflict"]}')
+        self.stdout.write(
+            f'  Profile pictures created: {stats["profile_pictures_created"]}'
+        )
+        self.stdout.write(
+            f'  Profile pictures skipped: {stats["profile_pictures_skipped"]}'
+        )
+        self.stdout.write(
+            f'  Profile pictures failed: {stats["profile_pictures_failed"]}'
+        )
+        failure_reasons = stats.get('profile_picture_failure_reasons') or {}
+        if failure_reasons:
+            self.stdout.write('  Profile picture failure reasons:')
+            for reason, count in sorted(
+                failure_reasons.items(),
+                key=lambda item: (-item[1], item[0]),
+            ):
+                self.stdout.write(f'    {reason}: {count}')
+        self.stdout.write(f'  Skipped invalid: {stats["skipped_invalid"]}')
+        self.stdout.write(f'  Errors: {stats["errors"]}')
+        self.stdout.write(
+            f'  {"Not imported" if commit else "Would not import"}: {not_imported}'
+        )
 
     def _report_not_imported_by_run(self, user_model, legacy_db_config, run_id, limit=None, only_user_id=None):
         rows = self._fetch_symfony_users(
@@ -482,6 +581,121 @@ class Command(BaseCommand):
 
         user.legacy_user_info = legacy_info
 
+    def _read_legacy_profile_picture(self, profilepicture, options):
+        if not profilepicture:
+            return None
+
+        profilepicture = str(profilepicture).strip().lstrip('/\\')
+        if not profilepicture:
+            return None
+
+        image_root = options.get('legacy_image_root')
+        if image_root:
+            image_path = os.path.abspath(os.path.join(image_root, profilepicture))
+            root_path = os.path.abspath(image_root)
+            if os.path.commonpath([root_path, image_path]) != root_path:
+                raise ValueError('Legacy profile picture path escapes the image root.')
+            with open(image_path, 'rb') as image_file:
+                return os.path.basename(profilepicture), image_file.read()
+
+        base_url = options.get('legacy_image_base_url')
+        if not base_url:
+            raise CommandError('Missing required profile picture base URL.')
+
+        image_url = base_url.rstrip('/') + '/' + quote(profilepicture)
+        with urlopen(image_url, timeout=30) as response:
+            content_type = response.headers.get_content_type()
+            data = response.read()
+
+        return os.path.basename(profilepicture), data, content_type
+
+    def _import_profile_picture(self, user, row, options):
+        profilepicture = row.get('profilepicture')
+        if not profilepicture:
+            return 'skipped', None
+
+        if user.image('profilepicture') is not None:
+            return 'skipped', None
+
+        try:
+            result = self._read_legacy_profile_picture(profilepicture, options)
+            if result is None:
+                return 'skipped', None
+
+            if len(result) == 2:
+                filename, image_data = result
+                content_type = mimetypes.guess_type(filename)[0]
+            else:
+                filename, image_data, content_type = result
+
+            if not image_data:
+                return 'failed', ('Empty response', 'Legacy image response was empty')
+
+            content_type = content_type or mimetypes.guess_type(filename)[0] or 'application/octet-stream'
+            md5 = hashlib.md5(image_data).hexdigest()
+            uploaded_file = SimpleUploadedFile(
+                filename,
+                image_data,
+                content_type=content_type,
+            )
+
+            with transaction.atomic():
+                image_store = ServerImageStore.objects.create(
+                    source_image=uploaded_file,
+                    uploaded_by=user,
+                    md5=md5,
+                )
+                ServerContentImage.objects.create(
+                    image_store=image_store,
+                    content_type=ContentType.objects.get_for_model(user),
+                    object_id=user.id,
+                    image_type='profilepicture',
+                    is_primary=True,
+                )
+
+            return 'created', None
+        except HTTPError as exc:
+            return 'failed', (
+                f'HTTP {exc.code}',
+                f'HTTP {exc.code} while reading {exc.url}',
+            )
+        except URLError as exc:
+            return 'failed', (
+                'URL error',
+                f'URL error while reading {profilepicture}: {exc.reason}',
+            )
+        except OSError as exc:
+            return 'failed', (
+                'File error',
+                f'File error while reading {profilepicture}: {exc}',
+            )
+        except ValueError as exc:
+            return 'failed', (
+                'Invalid source',
+                f'Invalid profile picture source {profilepicture}: {exc}',
+            )
+
+    def _record_profile_picture_result(self, stats, row, result, options):
+        status, failure = result
+        stats[f'profile_pictures_{status}'] += 1
+        if status != 'failed':
+            return
+
+        category, detail = failure
+        failure_reasons = stats['profile_picture_failure_reasons']
+        failure_reasons[category] = failure_reasons.get(category, 0) + 1
+
+        error_limit = max(0, options.get('profile_picture_error_limit', 20))
+        if stats['profile_picture_errors_logged'] >= error_limit:
+            return
+
+        stats['profile_picture_errors_logged'] += 1
+        self.stdout.write(
+            self.style.WARNING(
+                f"Could not import profile picture for pd_user id={row['id']}: {detail}"
+            )
+        )
+
     def _build_legacy_user_info(self, row, run_id=None):
         return {
             'source': 'beachexplorer',
@@ -501,6 +715,7 @@ class Command(BaseCommand):
                 'password': row.get('password'),
                 'createdat': str(row.get('createdat')) if row.get('createdat') else None,
                 'birthday': str(row.get('birthday')) if row.get('birthday') else None,
+                'profilepicture': row.get('profilepicture'),
             },
             'import_command': 'import_symfony_users',
             'version': 1,
@@ -562,7 +777,7 @@ class Command(BaseCommand):
 
         sql = (
             'SELECT id, username, email, firstname, lastname, '
-            'salt, password, createdat, birthday '
+            'salt, password, createdat, birthday, profilepicture '
             'FROM pd_user'
             f'{where_sql} '
             'ORDER BY id ASC'

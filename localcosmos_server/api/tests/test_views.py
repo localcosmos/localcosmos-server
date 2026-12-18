@@ -22,6 +22,7 @@ from django.contrib.auth import get_user_model
 from django_rest_passwordreset.models import ResetPasswordToken
 
 import json
+from unittest.mock import patch
 
 from django.core.cache import cache
 
@@ -1068,6 +1069,7 @@ class TestTaxonProfileDetail(GetJWTokenMixin, WithUser, WithApp, APITestCase):
         su = self.create_superuser()
         self.authed_client = self.get_authenticated_client(self.user.username, self.test_password)
         self.test_pk = 1
+        self.test_name = 'Abies alba'
         self.test_taxon = {
             "taxon_source": "taxonomy.sources.col",
             "name_uuid": "01ad3dc7-e744-499f-9097-abb4760fdbc4"
@@ -1097,6 +1099,52 @@ class TestTaxonProfileDetail(GetJWTokenMixin, WithUser, WithApp, APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.data['nameUuid'], self.test_taxon['name_uuid'])
+
+    @test_settings
+    @patch('localcosmos_server.api.views.TaxonProfileByNameDetail.get_taxon_profiles_by_name')
+    def test_get_taxon_profile_by_name_multiple_matches_404(self, get_taxon_profiles_by_name):
+        get_taxon_profiles_by_name.return_value = [
+            {'nameUuid': 'first'},
+            {'nameUuid': 'second'},
+        ]
+
+        url_kwargs = {
+            'app_uuid': str(self.app.uuid),
+        }
+        url = reverse('api_taxon_profile_search', kwargs=url_kwargs)
+        response = self.authed_client.get(url, {'name': 'duplicated-name'})
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(response.data['detail'], 'Multiple taxon profiles found for this name.')
+
+    @test_settings
+    def test_get_taxon_profile_by_name_404(self):
+        url_kwargs = {
+            'app_uuid': str(self.app.uuid),
+        }
+        url = reverse('api_taxon_profile_search', kwargs=url_kwargs)
+        response = self.authed_client.get(url, {'name': 'this-profile-does-not-exist'})
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    @test_settings
+    def test_get_taxon_profile_by_name_success(self):
+        url_kwargs = {
+            'app_uuid': str(self.app.uuid),
+        }
+        url = reverse('api_taxon_profile_search', kwargs=url_kwargs)
+        response = self.authed_client.get(url, {'name': self.test_name})
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data['nameUuid'], self.test_taxon['name_uuid'])
+
+    @test_settings
+    def test_get_taxon_profile_by_name_missing_name_400(self):
+        url_kwargs = {
+            'app_uuid': str(self.app.uuid),
+        }
+        url = reverse('api_taxon_profile_search', kwargs=url_kwargs)
+        response = self.authed_client.get(url)
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
 
 class TestTaxonProfileList(GetJWTokenMixin, WithUser, WithApp, APITestCase):
@@ -1145,19 +1193,40 @@ class TestAllTaxonProfiles(GetJWTokenMixin, WithUser, WithApp, APITestCase):
         url = reverse('api_all_taxon_profiles', kwargs=url_kwargs)
         response = self.authed_client.get(url)
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        
-        expected_respoinse = [
-            {
-                'taxonProfileId': 1,
-                'taxonLatname': 'Abies alba',
-                'taxonAuthor': 'Mill.',
-                'vernacular': {
-                    'de': 'Weisstanne'
+        self.assertEqual(response.data, {
+            'count': 1,
+            'page': 1,
+            'page_size': 20,
+            'results': [
+                {
+                    'taxonProfileId': 1,
+                    'taxonLatname': 'Abies alba',
+                    'taxonAuthor': 'Mill.',
+                    'vernacular': {
+                        'de': 'Weisstanne'
+                    }
                 }
-            }
-        ]
+            ]
+        })
 
-        self.assertEqual(response.data, expected_respoinse)
+    @test_settings
+    def test_get_taxon_profile_list_is_paginated(self):
+        url_kwargs = {
+            'app_uuid': str(self.app.uuid),
+        }
+        url = reverse('api_all_taxon_profiles', kwargs=url_kwargs)
+        response = self.authed_client.get(url, {
+            'page': 2,
+            'page_size': 1,
+        })
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data, {
+            'count': 0,
+            'page': 2,
+            'page_size': 1,
+            'results': [],
+        })
 
 
 class TestTaxonProfilesTagList(GetJWTokenMixin, WithUser, WithApp, APITestCase):

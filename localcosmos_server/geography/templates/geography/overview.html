@@ -6,6 +6,15 @@
 	<div class="row">
 		<div class="col-12 mt-4">
             <h1>{% trans 'Geographies for' %} {{ app.name }}</h1>
+		    <div class="mb-3">
+		        <label class="form-label" for="polygon-search-input">{% trans 'Search polygons by name' %}</label>
+		        <input
+		            id="polygon-search-input"
+		            type="text"
+		            class="form-control"
+		            placeholder="{% trans 'Type a polygon name' %}"
+		        >
+		    </div>
             <div id="polygon-category-list"></div>
             <div>
                 <button type="button" class="xhr btn btn-outline-primary" data-url="{% url 'geography:add_polygon_category' app.uid %}" ajax-target="ModalContent">

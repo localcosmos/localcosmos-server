@@ -50,14 +50,18 @@ class LocalcosmosUserSerializer(serializers.ModelSerializer):
 class LocalcosmosPublicUserSerializer(LocalcosmosUserSerializer):
 
     dataset_count = serializers.SerializerMethodField()
+    total_points = serializers.SerializerMethodField()
 
     def get_dataset_count(self, obj):
         return obj.dataset_count()
 
+    def get_total_points(self, obj):
+        return obj.total_points()
+
     class Meta:
         model = User
         fields = ('uuid', 'username', 'first_name', 'last_name', 'profile_picture', 'date_joined',
-                  'dataset_count')
+                  'dataset_count', 'total_points')
 
 
 class RegistrationSerializer(serializers.ModelSerializer):

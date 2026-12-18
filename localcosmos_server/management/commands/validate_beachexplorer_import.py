@@ -4,6 +4,7 @@ from collections import defaultdict
 
 from django.core.management.base import BaseCommand, CommandError
 from django.contrib.contenttypes.models import ContentType
+from django.db.models import Q
 
 from localcosmos_server.datasets.models import Dataset
 from localcosmos_server.achievements.models import UserPoints
@@ -76,6 +77,7 @@ class Command(BaseCommand):
         observation_form = ImportBeachexplorerObservationsCommand._get_observation_form(
             self,
             options['observation_form_name'],
+            app=app,
         )
 
         self.stdout.write(
@@ -219,13 +221,23 @@ class Command(BaseCommand):
         datasets = Dataset.objects.filter(
             app_uuid=app.uuid,
             observation_form=observation_form,
-            data__legacyImport__source='beachexplorer',
-            data__legacyImport__provider='symfony',
-            data__legacyImport__determinationId__in=determination_ids,
+        ).filter(
+            Q(
+                legacy_data__source='beachexplorer',
+                legacy_data__provider='symfony',
+                legacy_data__determinationId__in=determination_ids,
+            ) |
+            Q(
+                data__legacyImport__source='beachexplorer',
+                data__legacyImport__provider='symfony',
+                data__legacyImport__determinationId__in=determination_ids,
+            )
         ).select_related('user')
 
         for dataset in datasets:
-            legacy_import = dataset.data.get('legacyImport') if isinstance(dataset.data, dict) else None
+            legacy_import = dataset.legacy_data if isinstance(dataset.legacy_data, dict) else None
+            if not isinstance(legacy_import, dict):
+                legacy_import = dataset.data.get('legacyImport') if isinstance(dataset.data, dict) else None
             determination_id = None
             if isinstance(legacy_import, dict):
                 determination_id = legacy_import.get('determinationId')
